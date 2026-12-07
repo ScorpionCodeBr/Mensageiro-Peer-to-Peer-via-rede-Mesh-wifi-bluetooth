@@ -1,0 +1,166 @@
+# ResilientMesh Protocol (RMP)
+
+<!-- Tagline atraente e de alto impacto -->
+**Um protocolo aberto e descentralizado de rede mesh híbrida (Wi-Fi/Bluetooth/LoRa) para mensageria de emergência, resiliência em desastres naturais e contingência financeira offline.**
+
+> **Status — v0.1 (dez/2026): prova de conceito funcional.** O núcleo do
+> protocolo existe e funciona: pacotes assinados, roteamento multi-hop,
+> store-and-forward, cifra de ponta a ponta, canal oficial autenticado e
+> intenção de pagamento assinada. Os transportes de rádio (BLE e LoRa)
+> são **simulados** nesta versão; o único transporte real é TCP sobre
+> localhost. Leia as [limitações honestas](#-limitações-honestas) antes
+> de usar — um protocolo de emergência que exagera é perigoso.
+
+---
+
+## 📌 Visão Geral
+
+Em cenários de catástrofes naturais, a infraestrutura tradicional de telecomunicações (redes celulares e internet) é frequentemente a primeira a colapsar, isolando comunidades e inviabilizando o socorro imediato e operações econômicas vitais.
+
+O **ResilientMesh Protocol (RMP)** nasce com a missão de transformar dispositivos do dia a dia — como smartphones, wearables, notebooks e smart TVs — em nós dinâmicos de uma rede de comunicação autônoma, descentralizada e soberana. O objetivo principal é garantir que a informação continue fluindo e salvando vidas, mesmo em condições de blecaute total de conectividade.
+
+Este é um projeto **Open-Source** focado na especificação, arquitetura e implementação de um protocolo de camada de rede e aplicação de código aberto.
+
+---
+
+## 🚀 Como rodar a v0.1 (3 comandos)
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q           # 61 testes — todos passam
+.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS e store-and-forward
+```
+
+A demo mostra 3 nós em linha (A — B — C), em que **A não alcança C
+diretamente**: a mensagem chega a C passando por B (multi-hop), o SOS
+chega a todos, e um nó offline recebe a mensagem guardada quando volta.
+
+Dois nós **reais** conversando por TCP (dois terminais):
+
+```bash
+# terminal 1
+.venv/bin/python -m rmp.cli keygen --out ana.pem --name Ana
+.venv/bin/python -m rmp.cli node --identity ana.pem --port 9001 --peer 127.0.0.1:9002
+# terminal 2
+.venv/bin/python -m rmp.cli keygen --out bia.pem --name Bia
+.venv/bin/python -m rmp.cli node --identity bia.pem --port 9002 --peer 127.0.0.1:9001
+```
+
+---
+
+## 🏛️ Arquitetura (v0.1)
+
+```
+rmp/
+  packet.py      formato do pacote, assinatura, serialização
+  crypto.py      Ed25519 (assinatura) + X25519/ChaCha20-Poly1305 (E2EE)
+  identity.py    chaves do nó; node_id = SHA-256 da chave pública
+  router.py      inundação controlada (dedup por id + TTL + store-and-forward)
+  store.py       fila de pacotes guardados para entregar depois
+  node.py        o nó: junta tudo (API do aplicativo)
+  transports.py  perfis, meio simulado (Wi-Fi/BLE/LoRa) e TCP real
+  payment.py     intenção de pagamento ASSINADA (fila p/ liquidação futura)
+  broadcast.py   canal oficial autenticado (ex.: Defesa Civil)
+  cli.py         linha de comando (keygen, demo, node)
+```
+
+**Especificação completa:** [`docs/SPEC.md`](docs/SPEC.md) — formato do
+pacote, tipos de mensagem, roteamento, criptografia, transportes,
+pagamentos e o que a v0.1 **não** faz.
+
+**Como funciona, em 30 segundos:** cada nó tem uma identidade (chave
+pública); toda mensagem é assinada e viaja em pacotes com TTL; quem
+recebe verifica a assinatura, entrega se for o destino e retransmite
+se não for — assim a mensagem atravessa a malha de salto em salto até
+chegar. Se o destino estiver offline, o pacote é guardado e entregue
+quando ele voltar.
+
+---
+
+## 🎯 Pilares Estratégicos e Casos de Uso
+
+### 1. Mensageria de Socorro e Coordenação Humana
+* **Comunicação Off-Grid:** Troca de mensagens de texto, geolocalização e alertas de emergência via conexões ponto a ponto (P2P), sem necessidade de operadoras ou servidores centrais.
+* **Rede Multi-Hop Oportunista:** Cada dispositivo atua como um roteador. Se o dispositivo A não alcança o dispositivo C, a mensagem é propagada de forma segura através do dispositivo B, expandindo o alcance da rede organicamente.
+
+### 2. Resiliência Financeira e Transações Offline
+* **Contingência Bancária:** Em situações de isolamento de rede, a atividade econômica local trava. O RMP prevê uma camada criptográfica para permitir o enfileiramento e a validação ponta a ponto de transações financeiras críticas (como fluxos de pagamentos e transferências essenciais).
+* **Sincronização Assíncrona:** As transações são assinadas digitalmente de forma offline, propagadas pela malha mesh e liquidadas assim que qualquer nó da rede restabelecer conexão com o backhaul da internet.
+
+> ⚠️ **Honestidade da v0.1:** a v0.1 implementa a **intenção de pagamento
+> assinada e enfileirada** — não a liquidação, nem a prevenção de gasto
+> duplo offline (impossível sem registro central ou consenso). A assinatura
+> prova quem prometeu e o quê, para cobrança posterior. Ver
+> [`docs/SPEC.md`](docs/SPEC.md) (seção 8) e [`SECURITY.md`](SECURITY.md).
+
+### 3. Intercomunicabilidade Universal (O Apelo aos Gigantes)
+* **Ecossistema Aberto:** O protocolo foi desenhado para ser agnóstico. O objetivo de longo prazo é que grandes plataformas de mensageria, como **Meta (WhatsApp)**, **Telegram** e aplicativos bancários, adotem e integrem o RMP nativamente.
+* **Efeito de Rede Imediato:** Se a Meta implementar este protocolo como uma camada de contingência no WhatsApp, bilhões de smartphones no mundo se transformarão instantaneamente na maior rede de segurança e resgate do planeta.
+
+---
+
+## 🛠️ Arquitetura Tecnológica Proposta (Conceitual)
+
+O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware disponível:
+
+1. **Camada de Enlace Física Atual (Ubíqua):**
+   * **Wi-Fi Direct / Ad-Hoc:** Para transmissão de alta largura de banda a distâncias médias.
+   * **Bluetooth Low Energy (BLE) / Bluetooth Mesh:** Para descoberta contínua de baixa energia, pareamento em plano de fundo e transmissão de pacotes leves (mensagens de texto).
+2. **Camada de Enlace Futura (Nativa):**
+   * **LoRa Mesh:** Defendemos e buscamos influenciar a indústria de hardware para que futuros chipsets de smartphones tragam integração nativa com frequências LoRa, permitindo comunicações de longo alcance (kilômetros) com consumo mínimo de bateria.
+3. **Dispositivos Abrangidos:**
+   * Smartphones (iOS/Android), smartwatches, aparelhos IoT, notebooks (Windows/Linux/macOS) e Smart TVs (atuando como repetidores estáticos de alto alcance dentro de residências).
+
+> Na v0.1, Wi-Fi Direct, BLE e LoRa existem como **perfis simulados**
+> (alcance, latência e perda configuráveis) para testar o protocolo.
+> BLE e Wi-Fi Direct reais (Android) são a v0.2 — ver
+> [`ROADMAP.md`](ROADMAP.md).
+
+---
+
+## ⚠️ Limitações honestas
+
+1. **BLE/Wi-Fi Direct/LoRa reais não existem nesta versão** — só simulados (e TCP real em localhost).
+2. **O pacote JSON (~350 bytes) não cabe num frame LoRa de 200 bytes** — o LoRa simulado rejeita pacotes na v0.1; falta codificação binária compacta ou fragmentação (v0.2).
+3. **Sem anonimato contra observador global** — origem, destino e horário viajam legíveis.
+4. **Sem proteção contra nó malicioso que descarta pacotes**, nem contra inundação (DoS) da malha.
+5. **Sem garantia de entrega** — não há ACK obrigatório; o remetente não sabe se a mensagem chegou.
+6. **Pagamento offline não é validado nem liquidado** — só a intenção assinada é registrada (ver acima).
+7. **Troca de chaves E2EE é manual** (fora da banda) na v0.1 — não há PKI nem anúncio automático de chaves.
+
+Detalhes em [`docs/SPEC.md`](docs/SPEC.md) (seção 10) e [`SECURITY.md`](SECURITY.md).
+
+---
+
+## 🤝 Como Contribuir (Chamado à Comunidade)
+
+**Atenção:** Eu sou o idealizador deste projeto, responsável pelo direcionamento estratégico, visão de produto e modelagem de negócios/impacto. Contudo, **não possuo background técnico em desenvolvimento de software**.
+
+Para tirarmos este protocolo do papel e transformá-lo em um padrão global capaz de salvar vidas, **precisamos de você**.
+
+Procuramos perfis de alto nível para cofundar e desenvolver este ecossistema:
+* **Engenheiros de Redes e Protocolos:** Especialistas em roteamento dinâmico, redes ad-hoc, protocolos mesh (como BATMAN, OLSR, Babel) e engenharia de rádio.
+* **Especialistas em Criptografia e Segurança:** Para desenhar a arquitetura de criptografia ponta a ponta (E2EE), prevenção de ataques de negação de serviço (DoS) na malha mesh e validação segura de transações offline.
+* **Desenvolvedores Core (Rust, C++, Go):** Para construir a engine de baixo nível altamente eficiente e portátil para múltiplos sistemas operacionais.
+* **Líderes de Open Source e Relações Governamentais/Corporativas:** Para nos ajudar a levar esta especificação técnica até comitês de padronização, grandes Big Techs (Meta, Apple, Google) e bancos centrais.
+
+Leia [`CONTRIBUTING.md`](CONTRIBUTING.md) antes de abrir um PR.
+
+---
+
+## 🚀 Como Apoiar e Impulsionar
+
+Se você não é desenvolvedor, mas acredita na causa:
+1. Deixe uma ⭐ **Star** neste repositório para aumentar nossa relevância no GitHub.
+2. Compartilhe o projeto em redes profissionais (LinkedIn, X) marcando engenheiros e decisores de tecnologia da **Meta, Telegram e grandes instituições financeiras**.
+3. Abra uma **Issue** com ideias de arquitetura, artigos acadêmicos correlatos ou sugestões de parcerias.
+
+---
+
+## 📄 Licença
+
+Este projeto é distribuído sob a licença **MIT**, garantindo que seja um bem público global, livre de royalties, altamente adotável por entidades públicas e privadas. Ver [`LICENSE`](LICENSE).
+
+---
+
+*"Quando as redes caem, a solidariedade e a tecnologia precisam permanecer de pé. Ajude-nos a construir a infraestrutura que salvará as próximas gerações em momentos de crise."*

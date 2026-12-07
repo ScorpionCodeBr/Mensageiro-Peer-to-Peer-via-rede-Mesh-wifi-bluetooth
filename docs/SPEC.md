@@ -1,0 +1,364 @@
+# ResilientMesh Protocol (RMP) Specification — v0.1
+
+> **Status:** working proof of concept. This specification describes what
+> v0.1 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> Nothing here is a promise: every claim has a test in `tests/` or a
+> demonstration in `scripts/demo_mesh.py`.
+
+Official language of the project: **English**.
+
+---
+
+## 1. Vision and principles
+
+RMP is an open, decentralized hybrid mesh messaging protocol
+(Wi-Fi / Bluetooth / LoRa) for emergencies: when cellular networks and the
+internet go down, people's own devices form the network.
+
+Principles of v0.1:
+
+1. **No central server.** There is no registration, login, or central
+   authority to send messages. Identity is the public key.
+2. **Always signed.** Every packet is signed. A message without a valid
+   signature is garbage and is discarded.
+3. **Simplicity before scale.** Routing is controlled flooding —
+   simple, robust, and sufficient for small and medium emergency networks.
+4. **Honesty about limits.** What does not work is written down (see
+   section 10). An emergency protocol that exaggerates is dangerous.
+
+---
+
+## 2. Packet format
+
+The packet is a **JSON UTF-8** object with the fields below. JSON was chosen
+in v0.1 for being readable, auditable, and easy to implement in any
+language — at the cost of larger packets (see the limitation in 6.3).
+
+| Field | Type | Description |
+|---|---|---|
+| `version` | int | Protocol version. v0.1 = `1`. Another version → packet rejected. |
+| `type` | string | `TEXT`, `LOCATION`, `SOS`, `BROADCAST`, `PAYMENT_INTENT`, `ACK` |
+| `packet_id` | string | UUID (32 hex). Identifies the packet; it is the basis of deduplication. |
+| `origin` | string | `node_id` of the sender (SHA-256 of the public key, section 3). |
+| `origin_pubkey` | string | Sender's Ed25519 public key, in base64. It travels along so any node can verify the signature without a key server. |
+| `destination` | string | `node_id` of the recipient, or `"*"` (broadcast — everyone receives). |
+| `ttl` | int | Remaining hops (default 5, maximum 5). Each retransmission decreases it by 1. At 0, the packet is discarded. |
+| `timestamp` | string | ISO 8601 in UTC, creation time. |
+| `payload` | object | Content, according to the type (section 2.1). |
+| `signature` | string | Ed25519 signature (base64) over the fields above **except `ttl` and the signature itself**, in canonical form (JSON with sorted keys, no spaces). |
+
+### Why is the TTL left out of the signature?
+
+Each retransmission decreases the TTL. If it were signed, the original
+signature would stop being valid at the first hop. TTL is not content — it
+is a hop counter — and inflating it gives the attacker no advantage: each
+node retransmits the same `packet_id` only once (deduplication, section 4),
+and the receiver rejects a TTL above the maximum (5).
+
+### 2.1 Message types and `payload`
+
+| Type | `payload` | Use |
+|---|---|---|
+| `TEXT` | `{"encrypted": false, "text": "..."}` or `{"encrypted": true, "ephemeral_pubkey": b64, "nonce": b64, "ciphertext": b64}` | 1-to-1 message. Without encryption, the text is readable by anyone who retransmits it (signed, but not secret). |
+| `LOCATION` | `{"latitude": float, "longitude": float, "note": "..."}` | Location. Latitude/longitude in decimal degrees (WGS84). |
+| `SOS` | `{"text": "...", "latitude"?: float, "longitude"?: float}` | Distress call. Always broadcast (`destination: "*"`). |
+| `BROADCAST` | `{"text": "...", "category": "...", "official": true}` | Authenticated official announcement (section 9). `category`: `alerta`, `abrigo`, `rota de fuga`, `fim do alerta`. |
+| `PAYMENT_INTENT` | `{"intent": {...}}` | Signed payment intent (section 8). |
+| `ACK` | `{"packet_id": "..."}` | Delivery confirmation (reserved; v0.1 does not require it). |
+
+---
+
+## 3. Identity and addressing
+
+* Each node generates **two keys** offline: **Ed25519** (signing) and
+  **X25519** (receiving encrypted messages). There is no registration or
+  certificate authority.
+* The **`node_id` is the SHA-256 of the Ed25519 public key, in hexadecimal**
+  (64 characters). The address IS the identity: whoever has the public key
+  computes the address; whoever does not have the private key cannot sign
+  as that node.
+* The receiver always verifies: `SHA-256(origin_pubkey) == origin`. If it
+  does not match, the packet is a forgery and is discarded.
+* Keys are saved in a PEM file with permission `0600` (only the owner reads
+  it). **Whoever loses the private key loses the identity** — there is no
+  "forgot password" in a decentralized system.
+
+Implementation: `rmp/identity.py`, `rmp/crypto.py`.
+
+---
+
+## 4. Routing: controlled flooding
+
+Since there is no server or routing table, v0.1 uses **controlled
+flooding**. Each node, upon receiving a packet, does the following, in this
+order:
+
+1. **Have I seen this `packet_id` before?** → Discard (duplicate). Each
+   node remembers the last 10,000 ids; this prevents infinite storms, even
+   in meshes with cycles (A→B→C→A).
+2. **Valid TTL?** → `ttl < 0` or `ttl > 5` → discard. `ttl == 0` →
+   discard (hops exhausted).
+3. **Coherent origin?** → `SHA-256(origin_pubkey) != origin` → discard.
+4. **Valid signature?** → No → discard, without replying to the sender
+   (no information is given to attackers).
+5. **Is it for me (or broadcast)?** → Deliver to the application (inbox).
+6. **Is it for another node and is there TTL left?** → Retransmit to all
+   neighbors with TTL−1.
+7. **Specific destination not reached by anyone?** → Store in
+   store-and-forward (section 4.3) to try again later.
+
+TTL is the **maximum number of hops (transmissions)**. With TTL 5, a packet
+crosses at most 5 transmissions (e.g. A→B→C→D→E→F).
+
+### 4.1 Honest limits
+
+* Flooding **does not scale** to thousands of nodes: each message is
+  retransmitted by almost the entire network. For a local emergency
+  (neighborhood, small town, shelter), it is acceptable. Protocols with a
+  routing table (BATMAN, OLSR, Babel) are the next step — see ROADMAP.md.
+* There is no "best route" choice: there is only "it arrives by some path".
+* There is no delivery guarantee without ACK: the sender does not know
+  whether the message arrived, unless the recipient replies.
+
+### 4.2 Neighbor discovery
+
+In v0.1, a node knows a neighbor when it **receives something from it** (the
+packet's `origin`). There are no periodic "hello, I'm here" beacons — that is
+v0.2 work. In practice, the demo and tests work because transmission is by
+flooding: there is no need to know the neighbor beforehand.
+
+### 4.3 Store-and-forward
+
+When the destination is not reached (offline, out of range), the node stores
+the packet and tries again when the destination reappears — whether because a
+neighbor sent something (discovery) or via an explicit attempt
+(`node.retry_pending()`).
+
+* Time to live: 24 h (configurable). Capacity: 500 packets; when full, it
+  discards the oldest (FIFO).
+* Optional persistence in a JSON file (survives restarting the node).
+* This is **not** guaranteed delivery: it is "try again later". Without
+  ACK, nobody should assume the message arrived.
+
+Implementation: `rmp/router.py`, `rmp/store.py`.
+
+---
+
+## 5. Cryptography
+
+Library: **`cryptography`** (Python). It is a mandatory dependency — there
+is no "no cryptography" mode, because an emergency protocol without
+signatures would allow forging an SOS or an official announcement.
+
+### 5.1 Signing — Ed25519
+
+* Every message is signed with the sender's Ed25519 key.
+* The signature covers all packet fields except `ttl` and itself
+  (see section 2).
+* Verification: any node, using the public key that travels in the packet.
+
+### 5.2 End-to-end encryption (E2EE) — X25519 + HKDF + ChaCha20-Poly1305
+
+* The sender generates a **new ephemeral key per message**, combines it with
+  the recipient's X25519 public key (Diffie-Hellman), derives the cipher key
+  with HKDF-SHA256 (label `rmp-v1-e2ee`), and encrypts with
+  ChaCha20-Poly1305 (which authenticates: any alteration is detected).
+* Only the recipient decrypts. An intermediary node that retransmits does
+  not read the content — but **knows a message exists, who sent it, and to
+  whom** (metadata is not encrypted in v0.1; see SECURITY.md).
+* The envelope travels in the TEXT packet's `payload` (`encrypted: true`).
+
+### 5.3 Key distribution — ⚠️ v0.1 limitation
+
+**There is no PKI or automatic key exchange.** To send encrypted, the
+sender needs the recipient's X25519 public key, obtained **out of band**
+(QR code, prior contact, etc.). In v0.2, nodes will start announcing
+their X25519 public keys in signed presence packets. Unencrypted
+messages keep working normally — signed, but readable by whoever
+retransmits them.
+
+---
+
+## 6. Transports
+
+A transport is "the radio" over which packets travel. v0.1 defines a
+single abstraction (`TransportProfile`: range, latency, loss, maximum
+size) and four implementations:
+
+| Transport | Status v0.1 | Range | Latency | Loss | Max packet |
+|---|---|---|---|---|---|
+| `loopback-tcp` | ✅ **REAL** (TCP localhost) | — | ~0 | 0 | 1 MB |
+| `wifi-direct` | 🟡 **SIMULATED** | 100 m | 10–50 ms | 1% | 1 MB |
+| `ble` | 🟡 **SIMULATED** | 30 m | 50–300 ms | 5% | 512 B |
+| `lora` | 🟡 **SIMULATED** | 3 km | 0.5–2 s | 10% | 200 B |
+
+### 6.1 LoopbackTCP (real)
+
+A real TCP server on `127.0.0.1:port`. Each message is a frame
+(4 bytes of size + JSON). Two nodes in different terminals really talk —
+see `python -m rmp.cli node`. It is the only real transport in v0.1 and
+serves to validate the protocol outside the simulation.
+
+### 6.2 Simulated medium (`SimulatedMedium`)
+
+The "world" of tests and the demo: nodes with position (x, y), range per
+transport, random latency and loss (fixed seed = reproducible),
+online/offline nodes. Each delivery (or loss) is recorded, so the demo
+can reconstruct the path taken. Nothing here uses a real radio — and
+nothing here pretends to.
+
+### 6.3 ⚠️ LoRa and packet size
+
+**Real limitation, found during testing:** an RMP packet in JSON
+with an Ed25519 signature is **~350 bytes** — it does not fit in a
+200-byte LoRa frame, even with short text. In v0.1, the simulated LoRa
+**rejects** these packets (and the test `test_lora_pacote_json_nao_cabe_na_v01`
+proves it). For LoRa to really work, v0.2 needs compact binary encoding
+(e.g. CBOR) or fragmentation with reassembly — see ROADMAP.md. We do not
+hide the problem: it is in the code, in the tests, and in this document.
+
+### 6.4 Note on TCP and store-and-forward
+
+TCP does not allow mapping an address to a `node_id` with certainty (an
+incoming connection uses an ephemeral port). Therefore, in v0.1, a node
+considers a destination "reached via TCP" if it successfully sent to at
+least one TCP peer **and** has already received something from that
+destination via TCP before. It is an honest heuristic, documented in the
+code (`rmp/node.py`).
+
+Implementation: `rmp/transports.py`.
+
+---
+
+## 7. Node
+
+The node (`rmp/node.py`) brings together identity, router, storage, and
+transports. Main API:
+
+```python
+node.send_text(destino, "oi")                 # text (optional: encrypt_to=key)
+node.send_location(destino, -16.68, -49.25)   # location
+node.send_sos("socorro", -16.68, -49.25)      # SOS broadcast
+node.decrypt_text(pacote)                     # decrypts encrypted TEXT
+node.retry_pending()                          # retries the stored packets
+node.start_tcp(porta) / node.add_tcp_peer(host, porta)
+node.inbox                                    # delivered messages
+node.neighbors                                # known neighbors
+```
+
+---
+
+## 8. Offline payments — signed intent, NOT settlement
+
+**Read carefully.** RMP v0.1 offers a **signed payment intent**: "I, the payer, commit to paying X to the payee, with this unique identifier, valid until this date". The intent travels through the mesh, enters a queue (`PaymentQueue`, persisted in JSON) and, when some node regains internet, an **external system** reads the queue and tries to settle each intent.
+
+What v0.1 does **NOT** do — and no honest protocol promises offline:
+
+* **Does not prevent offline double-spending.** Without a central registry
+  or consensus, nothing prevents promising the same money twice while
+  offline. The protection is different: the signature proves **who**
+  promised and **what**, so fraud leaves cryptographic proof and can be
+  collected on later.
+* **Does not verify balance.** Only the online settlement system verifies.
+* **Does not move money.** Storing in the queue moves nothing.
+
+Intent rules: value in **cents (integer)**, currency as a code
+(`BRL`, `USD`...), unique `intent_id` (avoids settling twice), validity
+(default 7 days). The queue rejects an intent with an invalid signature,
+expired, or duplicated. Any document saying RMP "validates offline
+transactions" is wrong — see SECURITY.md.
+
+Implementation: `rmp/payment.py`.
+
+---
+
+## 9. Authenticated official channel (broadcast)
+
+Official announcements (Civil Defense, city hall) use their own Ed25519
+key, separate from node keys. Each node keeps a list of official keys it
+trusts (configured out of band, e.g. when installing the app). The node only
+delivers/displays the announcement if:
+
+1. it is a `BROADCAST` marked `official`;
+2. the packet signature is valid;
+3. the origin key is on the trust list.
+
+A forged or tampered announcement is discarded — and the tests prove it.
+This protects **authenticity** ("it really was the Civil Defense"), not
+availability (an attacker may try to drown out the announcement by flooding
+the network — see SECURITY.md).
+
+Implementation: `rmp/broadcast.py`.
+
+---
+
+## 10. What v0.1 does NOT protect against / does NOT do
+
+Honest list — each item is a real limitation, not a detail:
+
+1. **No anonymity against a global observer.** Origin, destination, and
+   time travel in the clear. Anyone observing the network knows who talks
+   to whom.
+2. **No protection against a malicious node that drops packets.** An
+   intermediary can silently swallow messages; flooding mitigates it
+   (there are other paths), but does not solve it.
+3. **No defense against flooding (DoS).** An attacker can generate valid
+   packets en masse and congest the mesh. There is no rate limiting or
+   proof of work in v0.1.
+4. **No delivery guarantee.** Without mandatory ACK, the sender does not
+   know if it arrived. Store-and-forward retries, but does not guarantee.
+5. **No offline payment validation** (section 8).
+6. **LoRa does not carry JSON packets** (section 6.3).
+7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.2
+   (Android). v0.1 proves the protocol, not the radio.
+8. **Keys without rotation or revocation.** If an official key leaks,
+   revocation is manual (update the trust list).
+9. **Clocks not synchronized.** The `timestamp` is informational; there is
+   no strong protection against replay of old packets (deduplication
+   covers recent replays — 10,000 ids).
+10. **No metadata privacy** (section 5.2).
+
+See also `SECURITY.md` (full threat model).
+
+---
+
+## 11. How to run
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q        # 61 tests
+.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward
+.venv/bin/python -m rmp.cli demo
+```
+
+Two real nodes over TCP (two terminals):
+
+```bash
+# terminal 1
+.venv/bin/python -m rmp.cli keygen --out ana.pem --name Ana
+.venv/bin/python -m rmp.cli node --identity ana.pem --port 9001 --peer 127.0.0.1:9002
+# terminal 2
+.venv/bin/python -m rmp.cli keygen --out bia.pem --name Bia
+.venv/bin/python -m rmp.cli node --identity bia.pem --port 9002 --peer 127.0.0.1:9001
+```
+
+---
+
+## 12. Code structure
+
+```
+rmp/
+  packet.py      packet format, signing, serialization
+  crypto.py      Ed25519, X25519 + ChaCha20-Poly1305
+  identity.py    node keys, node_id, PEM persistence
+  router.py      controlled flooding, dedup, TTL
+  store.py       store-and-forward (persistent queue)
+  node.py        the node: brings it all together, application API
+  transports.py  profiles, simulated medium, real TCP
+  payment.py     signed payment intent + queue
+  broadcast.py   authenticated official channel
+  cli.py         command line (keygen, demo, node)
+scripts/demo_mesh.py   mesh demonstration (3 scenarios)
+tests/                 61 pytest tests
+docs/SPEC.md           this document
+```

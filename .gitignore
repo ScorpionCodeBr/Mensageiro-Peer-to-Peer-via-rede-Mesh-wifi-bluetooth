@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Ambiente virtual (cada um cria o seu)
+.venv/
+venv/
+env/
+
+# Identidades e dados locais — NUNCA commitar chaves privadas
+*.pem
+*.key
+identidades/
+
+# Arquivos de store/fila criados ao rodar localmente (nomes de exemplo)
+store.json
+fila-pagamentos.json
+
+# SO / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

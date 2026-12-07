@@ -1,0 +1,104 @@
+"""Tests for the packet format (rmp/packet.py)."""
+
+import pytest
+
+from rmp import crypto
+from rmp.identity import Identity
+from rmp.packet import DEFAULT_TTL, Packet, PacketType
+
+
+def _signed_packet(**kwargs):
+    ident = Identity.generate("test")
+    pkt = Packet(
+        type=kwargs.get("type", PacketType.TEXT),
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=kwargs.get("destination", "destination"),
+        payload=kwargs.get("payload", {"text": "hi"}),
+        ttl=kwargs.get("ttl", DEFAULT_TTL),
+    )
+    pkt.sign(ident.sign)
+    return ident, pkt
+
+
+def test_round_trip_serializacao():
+    """Packet -> bytes -> packet keeps everything, and the signature stays valid."""
+    ident, pkt = _signed_packet()
+    restored = Packet.from_bytes(pkt.to_bytes())
+    assert restored.packet_id == pkt.packet_id
+    assert restored.type == pkt.type
+    assert restored.origin == pkt.origin
+    assert restored.destination == pkt.destination
+    assert restored.payload == pkt.payload
+    assert restored.ttl == pkt.ttl
+    assert restored.timestamp == pkt.timestamp
+    assert restored.verify(crypto.verify_signature)
+
+
+def test_pacote_sem_assinatura_nao_verifica():
+    ident = Identity.generate("test")
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination="x",
+        payload={"text": "hi"},
+    )
+    assert pkt.verify(crypto.verify_signature) is False
+
+
+def test_adulterar_payload_invalida_assinatura():
+    """Changing a single character of the content invalidates the signature."""
+    ident, pkt = _signed_packet(payload={"text": "original"})
+    pkt.payload["text"] = "tampered"
+    assert pkt.verify(crypto.verify_signature) is False
+
+
+def test_adulterar_destino_invalida_assinatura():
+    ident, pkt = _signed_packet(destination="alice")
+    pkt.destination = "bob"
+    assert pkt.verify(crypto.verify_signature) is False
+
+
+def test_forwarded_diminui_ttl_e_mantem_id_e_assinatura():
+    """Relaying decreases the TTL by 1, keeps the id and the signature valid."""
+    ident, pkt = _signed_packet(ttl=5)
+    fwd = pkt.forwarded()
+    assert fwd.ttl == 4
+    assert fwd.packet_id == pkt.packet_id
+    assert fwd.verify(crypto.verify_signature)
+
+
+def test_from_bytes_rejeita_json_invalido():
+    with pytest.raises(ValueError):
+        Packet.from_bytes(b"this is not json")
+
+
+def test_from_bytes_rejeita_versao_desconhecida():
+    ident, pkt = _signed_packet()
+    data = pkt.to_dict()
+    data["version"] = 99
+    import json
+
+    with pytest.raises(ValueError):
+        Packet.from_bytes(json.dumps(data).encode())
+
+
+def test_from_bytes_rejeita_tipo_desconhecido():
+    ident, pkt = _signed_packet()
+    data = pkt.to_dict()
+    data["type"] = "TELEPATHY"
+    import json
+
+    with pytest.raises(ValueError):
+        Packet.from_bytes(json.dumps(data).encode())
+
+
+def test_from_bytes_rejeita_campo_faltando():
+    ident, pkt = _signed_packet()
+    data = pkt.to_dict()
+    del data["origin"]
+    import json
+
+    with pytest.raises(ValueError):
+        Packet.from_bytes(json.dumps(data).encode())

@@ -1,0 +1,70 @@
+# Security Policy — ResilientMesh Protocol (RMP) v0.1
+
+## Threat model (what the protocol protects against)
+
+RMP v0.1 protects against these attacks — and the tests prove it:
+
+| Threat | Protection | Where |
+|---|---|---|
+| Forging a message (claiming to be another node) | Ed25519 signature + `node_id` = hash of the public key | `rmp/packet.py`, `rmp/router.py` |
+| Altering a message in transit | Signature covers all content (except TTL) | `rmp/packet.py` |
+| Forging an official announcement (e.g. Civil Defense) | Signature by the official key + trust list | `rmp/broadcast.py` |
+| Altering the value of a payment intent | Intent signature covers value, payer, and payee | `rmp/payment.py` |
+| Reading an encrypted message in transit | E2EE X25519 + ChaCha20-Poly1305 (only the recipient decrypts) | `rmp/crypto.py` |
+| Replaying a packet to flood the network | Deduplication by `packet_id` + TTL | `rmp/router.py` |
+
+## What the protocol does NOT protect against (honest limits)
+
+Read carefully — this is as important as the table above:
+
+1. **Global observer / metadata.** Origin, destination, time, and size
+   travel in the clear. Anyone observing the network knows who talks to
+   whom, even with the content encrypted. There is no anonymity or
+   padding in v0.1.
+2. **Malicious node that drops packets.** An intermediary can silently
+   swallow messages. Flooding mitigates this (there are other paths),
+   but there is no detection or punishment of nodes that drop packets.
+3. **Denial of service (DoS).** No rate limiting, proof of work,
+   or reputation. An attacker with a radio can flood the mesh with
+   valid packets and congest the network.
+4. **Offline double-spending.** A signed payment intent proves who
+   promised what — but it does **not prevent** promising the same money
+   twice while offline, nor does it verify balance. Only the online
+   settlement system verifies. Never treat an intent as money received.
+5. **Key theft = identity theft.** Anyone with a node's `.pem` file
+   can impersonate it. Guard it like a password. There is no
+   automatic revocation in v0.1: revoking an official key is
+   manual (update the nodes' trust list).
+6. **Clocks.** The `timestamp` is informational. There is no clock
+   synchronization or strong protection against replay of old packets
+   (deduplication covers recent replays — the last 10,000 ids).
+7. **Official channel availability.** The announcement's authenticity is
+   guaranteed, but an attacker may try to drown it out by flooding the
+   network (see item 3).
+8. **Physical device security.** Nothing here protects against someone
+   with physical access to the device.
+
+## How to report a vulnerability
+
+**Do not open a public Issue with vulnerability details.** Send a
+private report to the maintainer via an Issue marked `security` without
+technical details, or through the repository's contact channel, stating:
+
+* what you found and what the impact is;
+* how to reproduce it (minimal steps);
+* whether there is a suggested fix.
+
+We will respond and fix it before disclosing. Allow a reasonable
+deadline (90 days) before disclosing publicly.
+
+## Practices for those who use or implement RMP
+
+* Never put private keys in the repository, in issues, or in
+  messages. `.pem` files are in `.gitignore` by default.
+* Treat the list of trusted official keys as critical configuration:
+  only include keys of authorities verified through another channel.
+* In a real emergency, confirm critical information (escape routes,
+  shelters) from more than one source — an authenticated announcement
+  proves the origin, not that the information is still current.
+* Do not use v0.1 as the only line of communication in a life-threatening
+  situation: it is a proof of concept, without field tests on real radio.

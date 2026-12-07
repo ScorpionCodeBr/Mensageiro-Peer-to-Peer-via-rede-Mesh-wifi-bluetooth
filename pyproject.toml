@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rmp"
+version = "0.1.0"
+description = "ResilientMesh Protocol (RMP) — hybrid mesh messaging (Wi-Fi/Bluetooth/LoRa) for emergencies"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "ScorpionCodeBr" }]
+dependencies = [
+    "cryptography>=42",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+]
+
+[project.scripts]
+rmp = "rmp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rmp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

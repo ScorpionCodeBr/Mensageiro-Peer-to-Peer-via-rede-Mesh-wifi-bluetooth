@@ -1,0 +1,154 @@
+"""RMP v0.1 mesh demo: 3 nodes, multi-hop, SOS and store-and-forward.
+
+Scenario (positions in meters, simulated Wi-Fi Direct with 100 m range):
+
+    A (0 m) -------- B (60 m) -------- C (120 m)
+
+A does NOT reach C directly (120 m > 100 m). A's message only reaches C
+through B. The demo proves this by showing the path taken, read from
+the simulated medium's record — this is not a pretend simulation: the
+packets really go through the router, with signature verification,
+deduplication and TTL.
+
+What the demo shows, in order:
+  1. Text from A to C via B (multi-hop) — path A -> B -> C.
+  2. SOS as broadcast — B and C receive it.
+  3. C goes offline, A sends text to C, B stores it (store-and-forward);
+     C comes back, B resends, C receives it.
+
+Usage:
+    python scripts/demo_mesh.py        (or: python -m rmp.cli demo)
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# Allows running as `python scripts/demo_mesh.py` from the repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from rmp.identity import Identity
+from rmp.node import Node
+from rmp.packet import PacketType
+from rmp.transports import SimulatedMedium, TransportProfile
+
+
+def _short(node_id: str) -> str:
+    return node_id[:8]
+
+
+def run_demo(real_time: bool = True, seed: int = 7) -> dict:
+    """Run the demo and return a summary with the results.
+
+    `seed` fixes the simulated medium's randomness so the result is
+    reproducible. Loss is zeroed in the demo's profiles on purpose: here
+    we want to demonstrate routing, not loss (loss is covered by the
+    tests, in test_transports.py).
+    """
+    wifi = TransportProfile(
+        name="wifi-direct", range_meters=100.0,
+        latency_min_s=0.01, latency_max_s=0.05,
+        loss_rate=0.0, max_payload_bytes=1_000_000,
+    )
+    medium = SimulatedMedium(seed=seed, real_time=real_time)
+
+    node_a = Node(Identity.generate("A"), medium=medium, profiles=[wifi])
+    node_b = Node(Identity.generate("B"), medium=medium, profiles=[wifi])
+    node_c = Node(Identity.generate("C"), medium=medium, profiles=[wifi])
+    medium.set_position(node_a.node_id, 0, 0)
+    medium.set_position(node_b.node_id, 60, 0)
+    medium.set_position(node_c.node_id, 120, 0)
+    names = {node_a.node_id: "A", node_b.node_id: "B", node_c.node_id: "C"}
+
+    def describe_path(packet_id: str) -> str:
+        """The path the packet took, as a sequence of visited nodes.
+
+        Since routing is by flooding, the packet may "visit" a node
+        more than once (the second visit is discarded by deduplication).
+        The sequence below shows ALL deliveries, to make the flooding
+        visible — what matters is that C is in the sequence and that
+        there is no direct A -> C delivery.
+        """
+        hops = medium.path_for(packet_id)
+        nodes = ["A"] + [names.get(to, _short(to)) for _from, to, _t in hops]
+        return " -> ".join(nodes)
+
+    def reached_directly(from_name: str, to_name: str, packet_id: str) -> bool:
+        """Was there a direct delivery from one node to another for this packet?"""
+        from_id = {"A": node_a.node_id, "B": node_b.node_id, "C": node_c.node_id}[from_name]
+        to_id = {"A": node_a.node_id, "B": node_b.node_id, "C": node_c.node_id}[to_name]
+        return any(f == from_id and t == to_id for f, t, _ in medium.path_for(packet_id))
+
+    ok = True
+    print("=" * 64)
+    print("ResilientMesh Protocol (RMP) v0.1 — mesh demo")
+    print("=" * 64)
+    print("Topology: A (0 m) --- B (60 m) --- C (120 m) | Wi-Fi range: 100 m")
+    print("A does NOT reach C directly. The message must go through B.\n")
+
+    # -- 1. Multi-hop ------------------------------------------------------
+    print("[1] A sends text to C (multi-hop)")
+    pkt1 = node_a.send_text(node_c.node_id, "Hi C, this is A — I got here via B!")
+    path1 = describe_path(pkt1.packet_id)
+    received1 = any(p.packet_id == pkt1.packet_id for p in node_c.inbox)
+    # Proof of multi-hop: C received it, B relayed it to C, and A NEVER
+    # delivered directly to C (out of range).
+    multi_hop_ok = (
+        received1
+        and reached_directly("B", "C", pkt1.packet_id)
+        and not reached_directly("A", "C", pkt1.packet_id)
+    )
+    print(f"    path taken: {path1}")
+    print(f"    Did C receive it? {'YES' if received1 else 'NO'} — "
+          f"text: {node_c.inbox[-1].payload.get('text') if received1 else '-'}")
+    print(f"    Did B relay to C? {'YES' if reached_directly('B', 'C', pkt1.packet_id) else 'NO'} | "
+          f"Did A deliver directly to C? {'YES (error!)' if reached_directly('A', 'C', pkt1.packet_id) else 'NO (correct — out of range)'}")
+    ok &= multi_hop_ok
+    print()
+
+    # -- 2. SOS as broadcast -----------------------------------------------
+    print("[2] A sends SOS as broadcast")
+    pkt2 = node_a.send_sos("SOS! I need help at the central square.", -16.68, -49.25)
+    sos_b = any(p.packet_id == pkt2.packet_id for p in node_b.inbox)
+    sos_c = any(p.packet_id == pkt2.packet_id for p in node_c.inbox)
+    print(f"    path taken: {describe_path(pkt2.packet_id)}")
+    print(f"    Did B receive it? {'YES' if sos_b else 'NO'} | Did C receive it? {'YES' if sos_c else 'NO'}")
+    ok &= sos_b and sos_c
+    print()
+
+    # -- 3. Store-and-forward ----------------------------------------------
+    print("[3] C goes offline; A sends text to C; B stores it; C comes back")
+    medium.set_online(node_c.node_id, False)
+    pkt3 = node_a.send_text(node_c.node_id, "C, this message is waiting for you!")
+    stored = pkt3.packet_id in node_b.store
+    received_while_offline = any(p.packet_id == pkt3.packet_id for p in node_c.inbox)
+    print(f"    C offline — did B store the packet? {'YES' if stored else 'NO'}")
+    print(f"    Did C receive it while offline? {'YES (error!)' if received_while_offline else 'NO (correct)'}")
+    ok &= stored and not received_while_offline
+
+    medium.set_online(node_c.node_id, True)
+    delivered = node_b.retry_pending()
+    received_after = any(p.packet_id == pkt3.packet_id for p in node_c.inbox)
+    print(f"    C is back — B resent {sum(len(v) for v in delivered.values())} stored packet(s)")
+    print(f"    Did C receive it after returning? {'YES' if received_after else 'NO'} — "
+          f"text: {node_c.inbox[-1].payload.get('text') if received_after else '-'}")
+    ok &= received_after
+    print()
+
+    print("=" * 64)
+    print(f"RESULT: {'ALL SCENARIOS PASSED' if ok else 'FAILURE — see above'}")
+    print("=" * 64)
+    return {
+        "ok": ok,
+        "path_a_to_c": path1,
+        "sos_b": sos_b,
+        "sos_c": sos_c,
+        "stored_while_offline": stored,
+        "received_after_return": received_after,
+    }
+
+
+if __name__ == "__main__":
+    summary = run_demo(real_time=True)
+    sys.exit(0 if summary["ok"] else 1)

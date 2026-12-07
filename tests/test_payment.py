@@ -1,0 +1,124 @@
+"""Payment intent tests (rmp/payment.py).
+
+These tests prove what the module promises — valid signature, queue,
+expiry — and also what it does NOT promise: no balance check
+nor double-spend check offline (see payment.py's docstring).
+"""
+
+import pytest
+
+from rmp.identity import Identity
+from rmp.payment import PaymentIntent, PaymentQueue, create_intent, format_amount
+
+
+def test_criar_intencao_assinada_verifica():
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    intent = create_intent(pagador, recebedor.node_id, 1500, "BRL", "bread")
+    assert intent.verify(pagador.public_key_bytes) is True
+    assert intent.amount == 1500
+    assert intent.payer == pagador.node_id
+    assert intent.payee == recebedor.node_id
+
+
+def test_intencao_com_valor_zero_rejeitada():
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    with pytest.raises(ValueError):
+        create_intent(pagador, recebedor.node_id, 0)
+    with pytest.raises(ValueError):
+        create_intent(pagador, recebedor.node_id, -100)
+
+
+def test_adulterar_valor_invalida_assinatura():
+    """Changing the amount after signing invalidates the intent."""
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    intent = create_intent(pagador, recebedor.node_id, 1500)
+    intent.amount = 150000  # tried to raise the amount
+    assert intent.verify(pagador.public_key_bytes) is False
+
+
+def test_assinar_com_outra_chave_recusado():
+    """Only the payer can sign their own intent: another signer is refused."""
+    pagador = Identity.generate("ana")
+    impostor = Identity.generate("mallory")
+    recebedor = Identity.generate("bia")
+    intent = PaymentIntent(
+        intent_id="abc",
+        payer=pagador.node_id,
+        payee=recebedor.node_id,
+        amount=1500,
+        currency="BRL",
+    )
+    with pytest.raises(ValueError):
+        intent.sign(impostor)
+
+
+def test_intencao_vencida_nao_verifica():
+    """An intent past its validity cannot enter the queue."""
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    intent = create_intent(pagador, recebedor.node_id, 1500, valid_days=7)
+    intent.expires_at = 0  # expired long ago
+    assert intent.verify(pagador.public_key_bytes) is False
+
+
+def test_fila_aceita_valida_rejeita_invalida_e_duplicada():
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    fila = PaymentQueue()
+    boa = create_intent(pagador, recebedor.node_id, 1500)
+    assert fila.add(boa, pagador.public_key_bytes) is True
+    assert fila.add(boa, pagador.public_key_bytes) is False  # duplicate
+    assert len(fila) == 1
+    # Tampered: rejected.
+    ruim = create_intent(pagador, recebedor.node_id, 2000)
+    ruim.amount = 999999
+    assert fila.add(ruim, pagador.public_key_bytes) is False
+    assert len(fila) == 1
+
+
+def test_fila_marca_liquidada_e_exporta():
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    fila = PaymentQueue()
+    intent = create_intent(pagador, recebedor.node_id, 1500, memo="rescue")
+    fila.add(intent, pagador.public_key_bytes)
+    exportado = fila.export()
+    assert len(exportado) == 1
+    assert exportado[0]["intent_id"] == intent.intent_id
+    assert exportado[0]["memo"] == "rescue"
+    assert fila.mark_settled(intent.intent_id) is True
+    assert len(fila) == 0
+
+
+def test_fila_persiste_em_arquivo(tmp_path):
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    path = tmp_path / "queue.json"
+    fila = PaymentQueue(path=path)
+    fila.add(create_intent(pagador, recebedor.node_id, 1500), pagador.public_key_bytes)
+    recarregada = PaymentQueue(path=path)
+    assert len(recarregada) == 1
+
+
+def test_intencao_viaja_como_pacote_e_volta():
+    """The intent wrapped in an RMP packet reaches the recipient intact."""
+    from tests.conftest import make_chain
+
+    _m, a, b, _c = make_chain()
+    intent = create_intent(a.identity, b.node_id, 2500, "BRL", "help")
+    pkt = intent.to_packet(a.identity)
+    a._send(pkt)
+    recebido = next(p for p in b.inbox if p.packet_id == pkt.packet_id)
+    restaurada = PaymentIntent.from_packet(recebido)
+    assert restaurada.intent_id == intent.intent_id
+    assert restaurada.amount == 2500
+    assert restaurada.verify(a.identity.public_key_bytes) is True
+
+
+def test_format_amount():
+    assert format_amount(1500, "BRL") == "R$ 15,00"
+    assert format_amount(99, "BRL") == "R$ 0,99"
+    assert format_amount(100, "USD") == "US$ 1,00"

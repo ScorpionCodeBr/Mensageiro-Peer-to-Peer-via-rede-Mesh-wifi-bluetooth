@@ -1,0 +1,160 @@
+"""Command-line interface for RMP v0.1.
+
+Usage:
+    python -m rmp.cli keygen --out identity.pem --name "Ana"
+        Generate a new identity (keys) and save it to the file.
+
+    python -m rmp.cli demo
+        Run the mesh demo (A -> B -> C, SOS and store-and-forward).
+
+    python -m rmp.cli node --identity identity.pem --port 9001 \\
+            --peer 127.0.0.1:9002
+        Start a real node (TCP localhost) and open an interactive prompt:
+        /msg <node_id> <text>    send text to a node
+        /sos <text>              send SOS as broadcast
+        /inbox                   show received messages
+        /peers                   show known neighbors
+        /quit                    exit
+
+    Two terminals, two identities, different ports: the nodes talk to
+    each other for real over TCP. Run `demo` first to see the mesh work.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+import time
+
+from rmp.identity import Identity
+from rmp.node import Node
+from rmp.packet import Packet, PacketType
+
+
+def _print_incoming(packet: Packet) -> None:
+    """Show a message that just arrived (node callback)."""
+    payload = packet.payload
+    origin = packet.origin[:8]
+    if packet.type == PacketType.TEXT:
+        text = payload.get("text", "<encrypted>")
+        print(f"\n[TEXT from {origin}] {text}")
+    elif packet.type == PacketType.SOS:
+        print(f"\n[SOS from {origin}] {payload.get('text', '')}")
+        if "latitude" in payload:
+            print(f"  location: {payload['latitude']}, {payload['longitude']}")
+    elif packet.type == PacketType.LOCATION:
+        print(f"\n[LOC from {origin}] {payload.get('latitude')}, "
+              f"{payload.get('longitude')} — {payload.get('note', '')}")
+    elif packet.type == PacketType.BROADCAST:
+        print(f"\n[OFFICIAL ANNOUNCEMENT] {payload.get('text', '')}")
+    elif packet.type == PacketType.PAYMENT_INTENT:
+        intent = payload.get("intent", {})
+        print(f"\n[PAYMENT from {origin}] {intent.get('amount')} "
+              f"{intent.get('currency')} — {intent.get('memo', '')}")
+    else:
+        print(f"\n[{packet.type} from {origin}] {payload}")
+    print("rmp> ", end="", flush=True)
+
+
+def cmd_keygen(args) -> int:
+    identity = Identity.generate(name=args.name or "")
+    path = identity.save(args.out)
+    print(f"Identity created: {identity.node_id}")
+    print(f"  name: {identity.name or '(unnamed)'}")
+    print(f"  file: {path}  (guard it like a password — whoever holds it is you on the network)")
+    return 0
+
+
+def cmd_demo(_args) -> int:
+    from scripts.demo_mesh import run_demo
+
+    summary = run_demo(real_time=True)
+    return 0 if summary["ok"] else 1
+
+
+def cmd_node(args) -> int:
+    identity = Identity.load(args.identity)
+    node = Node(identity, on_message=_print_incoming)
+    node.start_tcp(args.port)
+    for peer in args.peer or []:
+        host, port = peer.rsplit(":", 1)
+        node.add_tcp_peer(host, int(port))
+    print(f"Node {identity.name or ''} online — node_id: {node.node_id}")
+    print(f"  listening on TCP 127.0.0.1:{args.port}")
+    if args.peer:
+        print(f"  TCP peers: {', '.join(args.peer)}")
+    print("Commands: /msg <node_id> <text> | /sos <text> | /inbox | /peers | /quit")
+    print("rmp> ", end="", flush=True)
+
+    try:
+        while True:
+            try:
+                line = input()
+            except EOFError:
+                break
+            line = line.strip()
+            if not line:
+                print("rmp> ", end="", flush=True)
+                continue
+            if line in ("/quit", "/sair", "/exit"):
+                break
+            if line == "/inbox":
+                if not node.inbox:
+                    print("(inbox empty)")
+                for pkt in node.inbox:
+                    print(f"  [{pkt.type}] from {pkt.origin[:8]}: "
+                          f"{pkt.payload.get('text', pkt.payload)}")
+            elif line == "/peers":
+                if not node.neighbors:
+                    print("(no known neighbors yet)")
+                for neighbor in sorted(node.neighbors):
+                    print(f"  {neighbor[:16]}...")
+            elif line.startswith("/sos "):
+                node.send_sos(line[5:].strip())
+                print("(SOS sent as broadcast)")
+            elif line.startswith("/msg "):
+                parts = line[5:].split(" ", 1)
+                if len(parts) != 2:
+                    print("usage: /msg <node_id> <text>")
+                else:
+                    dest, text = parts
+                    node.send_text(dest, text)
+                    print(f"(sent to {dest[:8]}...)")
+            else:
+                print("unknown command. Try /msg, /sos, /inbox, /peers or /quit.")
+            print("rmp> ", end="", flush=True)
+    except KeyboardInterrupt:
+        print("\nExiting...")
+    finally:
+        node.stop_tcp()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="rmp", description="ResilientMesh Protocol (RMP) v0.1"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_keygen = sub.add_parser("keygen", help="generate a new identity")
+    p_keygen.add_argument("--out", required=True, help="file to save the identity to")
+    p_keygen.add_argument("--name", default="", help="node nickname")
+    p_keygen.set_defaults(func=cmd_keygen)
+
+    p_demo = sub.add_parser("demo", help="run the mesh demo")
+    p_demo.set_defaults(func=cmd_demo)
+
+    p_node = sub.add_parser("node", help="start an interactive TCP node")
+    p_node.add_argument("--identity", required=True, help="identity file (.pem)")
+    p_node.add_argument("--port", type=int, required=True, help="local TCP port")
+    p_node.add_argument("--peer", action="append", default=[],
+                        help="TCP peer host:port (repeatable)")
+    p_node.set_defaults(func=cmd_node)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

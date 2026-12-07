@@ -1,0 +1,64 @@
+# Roadmap — ResilientMesh Protocol (RMP)
+
+> This is the plan, not a promise. Each version is only considered ready
+> when the tests pass and the SPEC tells the truth about what works.
+
+## v0.1 — Proof of concept (✅ ready, Dec/2026)
+
+* Signed JSON packet (Ed25519), `node_id` = hash of the public key.
+* Controlled flooding routing (dedup + TTL + store-and-forward).
+* E2EE (X25519 + ChaCha20-Poly1305) with manual key exchange.
+* Transports: real TCP (localhost) + **simulated** Wi-Fi/BLE/LoRa.
+* SOS broadcast, location, authenticated official channel.
+* Signed payment intent + queue for future settlement.
+* Demo A → B → C (multi-hop), SOS and store-and-forward.
+* 61 pytest tests, honest SPEC, MIT LICENSE.
+
+**Known limitations of v0.1:** JSON packet does not fit LoRa
+(200 bytes); no real radio; no presence beacons; no rate
+limiting against DoS; no PKI/automatic key exchange.
+
+## v0.2 — Real radio and compact packets
+
+* **Real BLE and Wi-Fi Direct on Android** (demo app):
+  discovery, pairing, and packet exchange between two phones without
+  internet.
+* **Compact binary encoding** (e.g. CBOR) or **fragmentation with
+  reassembly**, so the packet fits LoRa (200 bytes).
+* **Signed presence beacons** (periodic "I'm here" announcement +
+  X25519 public key) — the basis for automatic E2EE key exchange
+  and neighbor discovery.
+* **ACK and delivery confirmation** (the sender will know whether the
+  message arrived).
+* Field test: two real phones, without internet, exchanging messages
+  at 30–100 m.
+
+## v0.3 — LoRa and scale
+
+* **Real LoRa** (external module via USB/Bluetooth or dedicated radio):
+  text messages over kilometers, using the compact encoding from v0.2.
+* **Routing at scale:** evaluate and, if approved, implement
+  BATMAN, OLSR, or Babel as an alternative to flooding (which does not
+  scale to thousands of nodes).
+* **Basic DoS defenses:** per-node rate limiting, maximum queue size,
+  dropping packets from abusive senders.
+* **Key rotation and revocation** (official and node keys).
+* Pilot with the municipal Civil Defense: official channel with a real
+  key, tested in a disaster drill.
+
+## v1.0 — Usable standard
+
+* Specification frozen and peer-reviewed (cryptography and networks).
+* Reference implementation in a portable language (Rust or Go) in
+  addition to Python.
+* Interoperability tested between independent implementations.
+* Real pilot in a community: neighborhood mesh network running without
+  internet for days.
+* Documentation for adoption by platforms (WhatsApp, Telegram, banks).
+
+## Ideas outside the roadmap (discuss first)
+
+* Integration with existing mesh networks (e.g. Meshtastic) — interoperate
+  instead of reinventing.
+* Incentives for repeaters (fixed nodes in shops/schools).
+* Formal standardization (IETF/IRTF or equivalent).

@@ -1,0 +1,328 @@
+"""RMP v0.1 transports (SPEC, section 6).
+
+A transport is "the radio" packets travel on. v0.1 defines a single
+abstraction — `TransportProfile` — and three SIMULATED implementations
+plus one REAL one:
+
+SIMULATED (do not use a real radio; they exist to test the protocol):
+* Simulated Wi-Fi Direct — medium range, fast, large packets.
+* Simulated BLE — short range (~30 m), slow, packets up to 512 bytes.
+* Simulated LoRa — long range (km), very slow, packets up to 200 bytes.
+
+REAL:
+* LoopbackTCP — real TCP over localhost (127.0.0.1). Two nodes running
+  on the same computer (or in different terminals) exchange real
+  messages over sockets. It is the real transport of v0.1.
+
+Real radio transports (real BLE and Wi-Fi Direct, on an Android phone)
+are v0.2 work (see ROADMAP.md). Nothing here pretends they already
+exist: the simulated medium makes the range, latency and loss of each
+technology explicit, so protocol tests are honest.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import socket
+import struct
+import threading
+import time
+from dataclasses import dataclass, field
+
+# ---------------------------------------------------------------------------
+# Transport profiles (characteristics of each "radio")
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TransportProfile:
+    """Characteristics of a transmission medium."""
+
+    name: str
+    range_meters: float       # maximum range in meters
+    latency_min_s: float      # smallest simulated latency (seconds)
+    latency_max_s: float      # largest simulated latency (seconds)
+    loss_rate: float          # fraction of packets lost (0.0 to 1.0)
+    max_payload_bytes: int    # largest packet accepted (LoRa is very limited)
+
+    def sample_latency(self, rng: random.Random) -> float:
+        """Draw a latency within this transport's range."""
+        return rng.uniform(self.latency_min_s, self.latency_max_s)
+
+
+# Profiles used by v0.1. The values are realistic approximations of each
+# technology, not lab measurements — they exist so the simulator behaves
+# plausibly (BLE short and slow, LoRa long and slow).
+WIFI_DIRECT = TransportProfile(
+    name="wifi-direct", range_meters=100.0,
+    latency_min_s=0.01, latency_max_s=0.05,
+    loss_rate=0.01, max_payload_bytes=1_000_000,
+)
+BLE = TransportProfile(
+    name="ble", range_meters=30.0,
+    latency_min_s=0.05, latency_max_s=0.30,
+    loss_rate=0.05, max_payload_bytes=512,
+)
+LORA = TransportProfile(
+    name="lora", range_meters=3000.0,
+    latency_min_s=0.5, latency_max_s=2.0,
+    loss_rate=0.10, max_payload_bytes=200,
+)
+LOOPBACK = TransportProfile(
+    name="loopback", range_meters=float("inf"),
+    latency_min_s=0.0, latency_max_s=0.0,
+    loss_rate=0.0, max_payload_bytes=1_000_000,
+)
+
+PROFILES = {"wifi-direct": WIFI_DIRECT, "ble": BLE, "lora": LORA, "loopback": LOOPBACK}
+
+
+# ---------------------------------------------------------------------------
+# Simulated medium: the "world" where nodes are and radios reach (or not)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DeliveryRecord:
+    """A delivery record, for debugging and for the demo to show the path."""
+
+    packet_id: str
+    from_node: str
+    to_node: str
+    transport: str
+    latency_s: float
+    delivered: bool
+    reason: str = ""  # e.g. "out of range", "lost", "too large for LoRa"
+
+
+class SimulatedMedium:
+    """The simulated environment: positions, range, latency, loss and on/offline.
+
+    Each node registers with a position (x, y) in meters. When a node
+    transmits, the medium delivers the packet to all nodes within that
+    transport's range — with the latency and loss drawn at random. Nodes
+    marked offline receive nothing (and, when they come back, the
+    store-and-forward tries again).
+
+    `seed` makes the simulation deterministic (same seed, same result),
+    which is essential for the tests. `real_time=True` makes the demo
+    actually wait for the simulated latency (capped at 0.3 s per hop, so
+    the demo does not get slow).
+    """
+
+    def __init__(self, seed: int | None = None, real_time: bool = False):
+        self._rng = random.Random(seed)
+        self.real_time = real_time
+        self._nodes: dict[str, dict] = {}  # node_id -> {"node", "x", "y", "online"}
+        self.deliveries: list[DeliveryRecord] = []
+        self._lock = threading.Lock()
+
+    # -- registration ----------------------------------------------------------
+
+    def register(self, node, x: float = 0.0, y: float = 0.0) -> None:
+        """Place a node on the map, at position (x, y) in meters, online."""
+        with self._lock:
+            self._nodes[node.node_id] = {"node": node, "x": x, "y": y, "online": True}
+
+    def set_position(self, node_id: str, x: float, y: float) -> None:
+        """Move a node (simulates physical displacement)."""
+        with self._lock:
+            if node_id in self._nodes:
+                self._nodes[node_id]["x"] = x
+                self._nodes[node_id]["y"] = y
+
+    def set_online(self, node_id: str, online: bool) -> None:
+        """Switch a node on/off (simulates running out of battery or signal)."""
+        with self._lock:
+            if node_id in self._nodes:
+                self._nodes[node_id]["online"] = online
+
+    def is_online(self, node_id: str) -> bool:
+        with self._lock:
+            entry = self._nodes.get(node_id)
+            return bool(entry and entry["online"])
+
+    def neighbors_of(self, node_id: str, profile: TransportProfile) -> list[str]:
+        """Nodes within reach of this node on this transport (online or not)."""
+        with self._lock:
+            me = self._nodes.get(node_id)
+            if not me:
+                return []
+            out = []
+            for other_id, other in self._nodes.items():
+                if other_id == node_id:
+                    continue
+                dist = math.hypot(other["x"] - me["x"], other["y"] - me["y"])
+                if dist <= profile.range_meters:
+                    out.append(other_id)
+            return out
+
+    # -- transmission -------------------------------------------------------
+
+    def transmit(
+        self, sender_id: str, profile: TransportProfile, data: bytes, packet_id: str
+    ) -> set[str]:
+        """Transmit `data` from node `sender_id` on this transport.
+
+        Returns the set of node_ids that RECEIVED the packet (so the
+        router knows whether the destination was reached or whether it
+        needs to store it for later). Each delivery (or loss) is recorded
+        in `self.deliveries`, so the demo can reconstruct the path.
+        """
+        with self._lock:
+            me = self._nodes.get(sender_id)
+            if not me:
+                return set()
+            targets = [
+                (other_id, other)
+                for other_id, other in self._nodes.items()
+                if other_id != sender_id
+            ]
+            reached: set[str] = set()
+            for other_id, other in targets:
+                dist = math.hypot(other["x"] - me["x"], other["y"] - me["y"])
+                latency = profile.sample_latency(self._rng)
+                if dist > profile.range_meters:
+                    self._record(packet_id, sender_id, other_id, profile.name,
+                                latency, False, "out of range")
+                    continue
+                if len(data) > profile.max_payload_bytes:
+                    self._record(packet_id, sender_id, other_id, profile.name,
+                                latency, False, "packet too large for the transport")
+                    continue
+                if not other["online"]:
+                    self._record(packet_id, sender_id, other_id, profile.name,
+                                latency, False, "node offline")
+                    continue
+                if self._rng.random() < profile.loss_rate:
+                    self._record(packet_id, sender_id, other_id, profile.name,
+                                latency, False, "lost (simulated loss)")
+                    continue
+                reached.add(other_id)
+                self._record(packet_id, sender_id, other_id, profile.name,
+                            latency, True)
+            # Deliver outside the lock: avoids deadlock if the receiver
+            # transmits back during reception.
+            deliveries = [
+                (self._nodes[nid]["node"], data, profile.name, sender_id)
+                for nid in reached
+            ]
+            latencies = {
+                rec.to_node: rec.latency_s
+                for rec in self.deliveries
+                if rec.packet_id == packet_id and rec.delivered
+            }
+        for node, payload, via, from_id in deliveries:
+            if self.real_time:
+                time.sleep(min(latencies.get(node.node_id, 0.0), 0.3))
+            node.receive(payload, via=via, from_node=from_id)
+        return reached
+
+    def _record(self, packet_id, from_node, to_node, transport, latency,
+                delivered, reason=""):
+        self.deliveries.append(
+            DeliveryRecord(packet_id, from_node, to_node, transport,
+                           latency, delivered, reason)
+        )
+
+    def path_for(self, packet_id: str) -> list[tuple[str, str, str]]:
+        """The path a packet took: list of (from, to, transport),
+        only with deliveries that actually happened."""
+        return [
+            (rec.from_node, rec.to_node, rec.transport)
+            for rec in self.deliveries
+            if rec.packet_id == packet_id and rec.delivered
+        ]
+
+
+# ---------------------------------------------------------------------------
+# LoopbackTCP: REAL transport over localhost (two nodes on the same computer)
+# ---------------------------------------------------------------------------
+
+class LoopbackTCPTransport:
+    """A real TCP server on 127.0.0.1:port.
+
+    Each message is a frame: 4 bytes (length, big-endian) + packet JSON.
+    There is no persistent connection: each send opens a connection,
+    sends the frame and closes — simple and sufficient for v0.1. The
+    receiver calls the node's `on_receive` (on its own thread; the node
+    serializes with a lock).
+    """
+
+    def __init__(self, port: int, on_receive):
+        self.port = port
+        self._on_receive = on_receive
+        self._server: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    @property
+    def actual_port(self) -> int:
+        """Port the server is actually listening on (useful when port 0
+        is requested and the system picks a free one)."""
+        if self._server is not None:
+            return self._server.getsockname()[1]
+        return self.port
+
+    def start(self) -> None:
+        """Open the server and start accepting connections in the background."""
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", self.port))
+        self._server.listen(16)
+        self._server.settimeout(0.5)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the server."""
+        self._stop.set()
+        if self._server:
+            self._server.close()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        try:
+            header = self._recv_exact(conn, 4)
+            if not header:
+                return
+            size = struct.unpack(">I", header)[0]
+            if size > 10_000_000:  # sanity check: never accept a giant frame
+                return
+            data = self._recv_exact(conn, size)
+            if data:
+                self._on_receive(data, via="loopback-tcp")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _recv_exact(conn: socket.socket, n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return b""
+            buf += chunk
+        return buf
+
+    @staticmethod
+    def send(host: str, port: int, data: bytes, timeout: float = 5.0) -> bool:
+        """Send a frame to a peer. Returns True if the peer accepted the bytes."""
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                sock.sendall(struct.pack(">I", len(data)) + data)
+            return True
+        except OSError:
+            return False

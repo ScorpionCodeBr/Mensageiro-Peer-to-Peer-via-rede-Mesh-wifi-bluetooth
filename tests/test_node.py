@@ -1,0 +1,98 @@
+"""Node integration tests: E2EE, location, demo and real TCP."""
+
+import time
+
+import pytest
+
+from rmp import crypto
+from rmp.identity import Identity
+from rmp.node import Node
+from rmp.packet import PacketType
+from scripts.demo_mesh import run_demo
+from tests.conftest import make_chain, make_node
+
+
+def test_texto_e2ee_so_destinatario_le():
+    """Encrypted text: the recipient reads it; an intermediary does not."""
+    _m, a, b, c = make_chain()
+    pkt = a.send_text(
+        c.node_id, "secret for C",
+        encrypt_to=c.identity.encryption_public_key_bytes,
+    )
+    assert pkt.payload.get("encrypted") is True
+    # C decrypts.
+    recebido = next(p for p in c.inbox if p.packet_id == pkt.packet_id)
+    assert c.decrypt_text(recebido) == "secret for C"
+    # B, which relayed it, has the packet in its inbox? No — it wasn't for B.
+    # But even if it did, it could not decrypt it:
+    with pytest.raises(Exception):
+        b.decrypt_text(recebido)
+
+
+def test_texto_sem_cifra_legivel():
+    """Without an encryption key, the text travels readable (signed, but not secret)."""
+    _m, a, b, _c = make_chain()
+    pkt = a.send_text(b.node_id, "hi, no secret")
+    recebido = next(p for p in b.inbox if p.packet_id == pkt.packet_id)
+    assert recebido.payload.get("encrypted") is False
+    assert b.decrypt_text(recebido) == "hi, no secret"
+
+
+def test_localizacao_viaja():
+    _m, a, b, _c = make_chain()
+    pkt = a.send_location(b.node_id, -16.68, -49.25, note="I'm here")
+    recebido = next(p for p in b.inbox if p.packet_id == pkt.packet_id)
+    assert recebido.type == PacketType.LOCATION
+    assert recebido.payload["latitude"] == -16.68
+    assert recebido.payload["longitude"] == -49.25
+
+
+def test_demo_completa_funciona():
+    """The demo (3 scenarios) really passes, without real time."""
+    summary = run_demo(real_time=False)
+    assert summary["ok"] is True
+    assert summary["received_after_return"] is True
+    assert summary["sos_b"] is True
+    assert summary["sos_c"] is True
+
+
+def _wait_for(node, packet_id, timeout=5.0):
+    """Wait until the packet shows up in the node's inbox (TCP is
+    asynchronous: delivery happens on a server thread)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if any(p.packet_id == packet_id for p in node.inbox):
+            return True
+        time.sleep(0.05)
+    return any(p.packet_id == packet_id for p in node.inbox)
+
+
+def test_tcp_loopback_dois_nos_conversam():
+    """Two real nodes, on different TCP ports, really exchange a message."""
+    node_a = Node(Identity.generate("A"))
+    node_b = Node(Identity.generate("B"))
+    try:
+        node_a.start_tcp(0)
+        node_b.start_tcp(0)
+        port_a = node_a._tcp.actual_port
+        port_b = node_b._tcp.actual_port
+        assert port_a != port_b
+        node_a.add_tcp_peer("127.0.0.1", port_b)
+        node_b.add_tcp_peer("127.0.0.1", port_a)
+        # B first sends something to A, so A learns that B exists via TCP.
+        pkt_b = node_b.send_text(node_a.node_id, "hi A, it's B")
+        assert _wait_for(node_a, pkt_b.packet_id)
+        # Now A replies; since A already knows B via TCP, the delivery counts.
+        pkt_a = node_a.send_text(node_b.node_id, "hi B, it's A")
+        assert _wait_for(node_b, pkt_a.packet_id)
+    finally:
+        node_a.stop_tcp()
+        node_b.stop_tcp()
+
+
+def test_no_sem_transporte_nao_quebra():
+    """A node with no medium and no TCP: sending doesn't blow up, it just reaches nobody."""
+    node = Node(Identity.generate("lonely"))
+    pkt = node.send_text("nobody", "hi?")
+    assert pkt.packet_id is not None
+    assert node.inbox == []
