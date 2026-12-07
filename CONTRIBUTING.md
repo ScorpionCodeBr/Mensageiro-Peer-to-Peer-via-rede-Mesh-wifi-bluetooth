@@ -54,12 +54,12 @@ Requirements: Python 3.11+ (tested on 3.12), `cryptography`, `pytest`.
 
 ## Areas that most need help
 
-* **Real radio (v0.2):** BLE and Wi-Fi Direct on Android.
-* **Compact encoding:** CBOR/binary or fragmentation to fit LoRa.
+* **Real radio (v0.6):** BLE and Wi-Fi Direct on Android.
 * **Routing at scale:** evaluate BATMAN/OLSR/Babel as an evolution of
   controlled flooding.
-* **Security:** rate limiting against DoS, key rotation/revocation,
-  signed presence beacons.
+* **Security:** rate limiting against DoS for packets (beacons alone
+  are rate-limited since v0.5), key rotation/revocation, authenticated
+  ACKs, key exchange with distant nodes.
 * **Field tests:** two real phones exchanging messages without internet.
 
 ## Code of Conduct

@@ -6,7 +6,7 @@
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 
-> **Status — v0.4 (Dec/2026).** The protocol core
+> **Status — v0.5 (Dec/2026).** The protocol core
 > exists and works: signed packets, multi-hop routing,
 > store-and-forward, end-to-end encryption, authenticated official
 > channel, and signed payment intent — plus the compact CBOR encoding:
@@ -17,7 +17,10 @@
 > fragments it holds (bitmap ACK) and the sender resends only the
 > missing ones, so a 500-character text over lossy LoRa (10% frame
 > loss) arrives 10 times out of 10, against 6 out of 10 without
-> retransmission. The radio transports (BLE and LoRa)
+> retransmission — and since v0.5, nodes discover each other with
+> signed presence beacons and the first message to a discovered
+> neighbor is encrypted automatically, with no manual key exchange.
+> The radio transports (BLE and LoRa)
 > are **simulated** in this version; the only real transport is TCP over
 > localhost. Read the [honest limitations](#-honest-limitations) before
 > using it — an emergency protocol that exaggerates is dangerous.
@@ -28,7 +31,7 @@
 
 | ✅ It is | ❌ It is not |
 |---|---|
-| An open protocol spec + a working Python reference implementation | A finished app you can install on your phone (real Android radio is v0.2) |
+| An open protocol spec + a working Python reference implementation | A finished app you can install on your phone (real Android radio is v0.6) |
 | Signed, multi-hop emergency messaging that works without internet | A replacement for the internet, or a guarantee every message arrives (only fragmented unicast over LoRa is retransmitted — see below) |
 | A signed, queued *intent* to pay, for later online settlement | A payment system — no offline double-spend prevention, no settlement |
 | A starting point for co-founders, researchers, and field testers | Production-ready infrastructure for life-or-death use — see [SECURITY.md](SECURITY.md) |
@@ -49,8 +52,8 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 106 tests — all passing
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, LoRa fragmentation + reliable delivery
+.venv/bin/python -m pytest -q           # 130 tests — all passing
+.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE
 ```
 
 The demo shows 3 nodes in a line (A — B — C), where **A cannot reach C
@@ -99,7 +102,7 @@ Two **real** nodes talking over TCP (two terminals):
 
 ---
 
-## 🏛️ Architecture (v0.4)
+## 🏛️ Architecture (v0.5)
 
 ```
 rmp/
@@ -107,6 +110,7 @@ rmp/
   codec.py       compact CBOR encoding — the packet in ~175 bytes, fits LoRa
   fragment.py    fragmentation with reassembly — long packets over LoRa
   ack.py         bitmap ACK + retransmission of lost fragments (v0.4)
+  presence.py    signed presence beacons + neighbor table + automatic E2EE (v0.5)
   crypto.py      Ed25519 (signing) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    node keys; node_id = SHA-256 of the public key
   router.py      controlled flooding (dedup by id + TTL + store-and-forward)
@@ -176,7 +180,7 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 > sender resends only the missing ones (up to 3 attempts), so the
 > same 500-character text over lossy LoRa arrives 10/10 times
 > instead of 6/10. Real BLE and Wi-Fi Direct (Android) are the
-> remaining v0.2 work — see [`ROADMAP.md`](ROADMAP.md).
+> remaining v0.6 work — see [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
@@ -188,7 +192,7 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 4. **No protection against a malicious node that drops packets**, nor against flooding (DoS) of the mesh. ACKs are unsigned by design (they would not fit a LoRa frame signed), so a forged ACK can only make the sender stop retransmitting early — the same damage as dropping fragments.
 5. **No delivery guarantee for small packets and broadcasts** — there is no ACK for them; the sender does not know if they arrived. Only fragmented unicast packets sent with `send_text_reliable` are retransmitted, and they give up after 3 attempts.
 6. **Offline payment is not validated or settled** — only the signed intent is recorded (see above).
-7. **E2EE key exchange is manual** (out-of-band) in v0.2 — no PKI or automatic key announcement.
+7. **E2EE key exchange is automatic for direct neighbors** (since v0.5: signed presence beacons) — but a node three hops away still needs its key exchanged out of band, and beacons prove a key signed a message, not that the node is physically near or that its self-declared name is true.
 
 Details in [`docs/SPEC.md`](docs/SPEC.md) (section 10) and [`SECURITY.md`](SECURITY.md).
 

@@ -1,4 +1,4 @@
-# Security Policy — ResilientMesh Protocol (RMP) v0.4
+# Security Policy — ResilientMesh Protocol (RMP) v0.5
 
 ## Threat model (what the protocol protects against)
 
@@ -12,6 +12,8 @@ RMP v0.1 protects against these attacks — and the tests prove it:
 | Altering the value of a payment intent | Intent signature covers value, payer, and payee | `rmp/payment.py` |
 | Reading an encrypted message in transit | E2EE X25519 + ChaCha20-Poly1305 (only the recipient decrypts) | `rmp/crypto.py` |
 | Replaying a packet to flood the network | Deduplication by `packet_id` + TTL | `rmp/router.py` |
+| Forging a presence beacon (claiming to be another node) | Ed25519 signature + counter (must strictly increase) | `rmp/presence.py` |
+| Replaying a beacon to fake presence | Counter check + rate limiting (0.5 s per node) | `rmp/presence.py` |
 
 ## What the protocol does NOT protect against (honest limits)
 
@@ -51,6 +53,16 @@ Read carefully — this is as important as the table above:
    network (see item 3).
 8. **Physical device security.** Nothing here protects against someone
    with physical access to the device.
+9. **Beacons prove a signature, not proximity or identity.** A beacon
+   can be re-broadcast by a third node, making distant nodes believe
+   the sender is nearby; the readable name is self-declared (anyone
+   can call themselves "Civil Defense"); and fake identities are free,
+   so an attacker can announce many fake neighbors (the table is
+   bounded at 256, which limits the damage but does not prevent it).
+   Never treat a beacon name as an authenticated identity, and never
+   treat presence as a location proof. The beacon counter also
+   restarts at 1 when a node restarts — neighbors reject its beacons
+   until the old entry expires (at most 90 s).
 
 ## How to report a vulnerability
 
@@ -74,5 +86,5 @@ deadline (90 days) before disclosing publicly.
 * In a real emergency, confirm critical information (escape routes,
   shelters) from more than one source — an authenticated announcement
   proves the origin, not that the information is still current.
-* Do not use v0.4 as the only line of communication in a life-threatening
+* Do not use v0.5 as the only line of communication in a life-threatening
   situation: it is a proof of concept, without field tests on real radio.

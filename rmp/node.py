@@ -8,7 +8,7 @@ The node brings all the pieces together:
 
 A node can live in two "worlds" at the same time: the simulated medium
 (for tests and for the demo) and the real TCP network on localhost (so
-two terminals can talk for real). In v0.2, real radio transports
+two terminals can talk for real). In v0.6, real radio transports
 (BLE / Wi-Fi Direct on Android) join here, in the same place.
 """
 
@@ -42,6 +42,12 @@ from rmp.fragment import (
 )
 from rmp.identity import Identity
 from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
+from rmp.presence import (
+    DEFAULT_BEACON_INTERVAL_S,
+    Beacon,
+    NeighborTable,
+    is_beacon,
+)
 from rmp.router import Router
 from rmp.store import PacketStore
 from rmp.transports import (
@@ -68,6 +74,7 @@ class Node:
         profiles: list[TransportProfile] | None = None,
         store: PacketStore | None = None,
         on_message: Callable[[Packet], None] | None = None,
+        presence: NeighborTable | None = None,
     ):
         self.identity = identity
         self.medium = medium
@@ -77,6 +84,21 @@ class Node:
         self.on_message = on_message
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.neighbors: set[str] = set()  # nodes we have heard something from
+        # Neighbors discovered by signed presence beacon (v0.5, see
+        # presence.py): direct radio range, with expiry. `neighbors`
+        # above is kept as the plain set for backward compatibility and
+        # is kept in sync with this table (see prune_neighbors).
+        self.presence = presence if presence is not None else NeighborTable()
+        # X25519 public keys learned from beacons, by node_id: the
+        # automatic E2EE key exchange (v0.5). A key is removed when its
+        # neighbor expires (see prune_neighbors).
+        self._contact_keys: dict[str, bytes] = {}
+        # Counter of the beacons this node sent (starts at 1, strictly
+        # increasing; restarts at 1 if the node restarts — see
+        # presence.py).
+        self._beacon_counter = 0
+        self._beacon_thread: threading.Thread | None = None
+        self._beacon_stop: threading.Event | None = None
         self.trusted_official_keys: set[bytes] = set()  # accepted official keys
         # Fragments of large packets arriving over LoRa are reassembled
         # here, before the router sees anything (see fragment.py).
@@ -152,8 +174,10 @@ class Node:
         public key, the text is encrypted end to end (only the
         recipient can read it). Without it, the text travels readable
         to any node that relays it — signed, but not confidential.
-        (In v0.1, contacts' X25519 keys must be exchanged out of
-        band; see SPEC, section 5.3.)"""
+        (Since v0.5, `encrypt_to` is usually filled in automatically
+        from the key learned from the recipient's beacon — see
+        `_encryption_key_for`; the manual out-of-band key still works
+        exactly as before.)"""
         if encrypt_to is not None:
             envelope = crypto.encrypt_for(encrypt_to, text.encode("utf-8"))
             return {
@@ -164,6 +188,22 @@ class Node:
             }
         return {"encrypted": False, "text": text}
 
+    def _encryption_key_for(
+        self, destination: str, encrypt_to: bytes | None
+    ) -> bytes | None:
+        """The X25519 key to encrypt a message to `destination` with.
+
+        An explicit key (out-of-band exchange, v0.1) always wins. When
+        none is given, the key learned from the destination's beacon
+        is used (automatic E2EE, v0.5) — so the first message to a
+        newly discovered neighbor is already encrypted, with no manual
+        step. Returns None when no key is known: the message then
+        travels readable (signed, but not confidential).
+        """
+        if encrypt_to is not None:
+            return encrypt_to
+        return self._contact_keys.get(destination)
+
     def send_text(
         self,
         destination: str,
@@ -172,8 +212,15 @@ class Node:
     ) -> Packet:
         """Send a text message to a node (best-effort: no ACK, no
         retransmission — see `send_text_reliable` for the reliable
-        variant over LoRa)."""
-        payload = self._text_payload(text, encrypt_to)
+        variant over LoRa).
+
+        When `encrypt_to` is not given and the destination's X25519
+        key was learned from its beacon (v0.5), the message is
+        encrypted automatically.
+        """
+        payload = self._text_payload(
+            text, self._encryption_key_for(destination, encrypt_to)
+        )
         packet = self._create_packet(PacketType.TEXT, destination, payload)
         self._send(packet)
         return packet
@@ -202,8 +249,13 @@ class Node:
         `send_text`, and the result says so (`delivered` False with
         a note): a single frame has no fragments to retransmit, and
         there is nothing to ACK that the sender does not already know.
+
+        Like `send_text`, encrypts automatically when the destination's
+        key was learned from its beacon and no explicit key is given.
         """
-        payload = self._text_payload(text, encrypt_to)
+        payload = self._text_payload(
+            text, self._encryption_key_for(destination, encrypt_to)
+        )
         packet = self._create_packet(PacketType.TEXT, destination, payload)
         result = self.send_reliable(
             packet, max_attempts=max_attempts, ack_wait_s=ack_wait_s
@@ -362,10 +414,11 @@ class Node:
 
         Returns the router's decision ("delivered", "relayed", "stored",
         "duplicate", "invalid", "dropped"), "fragment" when a fragment
-        arrived but the packet is not complete yet, or "ack" when an ACK
-        frame arrived. Malformed packets or ones with an invalid
-        signature are discarded silently — no reply to the sender, so
-        as not to give information to attackers.
+        arrived but the packet is not complete yet, "ack" when an ACK
+        frame arrived, or "beacon" when a presence beacon arrived.
+        Malformed packets or ones with an invalid signature are
+        discarded silently — no reply to the sender, so as not to give
+        information to attackers.
         """
         with self._lock:
             # ACK frames first: they are not packets — record them
@@ -373,6 +426,12 @@ class Node:
             if is_ack(raw):
                 self._handle_ack(raw)
                 return "ack"
+            # Presence beacons (v0.5): signed "I'm here" frames from a
+            # direct neighbor. They are never relayed — a beacon only
+            # proves the sender is in direct radio range.
+            if is_beacon(raw):
+                self._handle_beacon(raw)
+                return "beacon"
             # Fragments: reassemble the whole packet before the
             # router sees anything. The signature is verified on the
             # reassembled packet, never on a single fragment.
@@ -398,6 +457,94 @@ class Node:
         """A fully decoded packet: note the neighbor, then route it."""
         self._note_neighbor(from_node)
         return self.router.handle(packet)
+
+    # -- presence beacons (v0.5, SPEC section 4.4) --------------------------
+
+    def send_beacon(self) -> Beacon:
+        """Announce this node to direct neighbors: a signed beacon with
+        this node's X25519 public key, broadcast on all simulated radio
+        transports (never over TCP — TCP peers are not radio neighbors).
+        Neighbors that hear it discover this node and can encrypt
+        messages to it automatically. Returns the beacon that was sent
+        (with its counter, so tests can track it)."""
+        with self._lock:
+            self.prune_neighbors()
+            self._beacon_counter += 1
+            beacon = Beacon.create(self.identity, self._beacon_counter)
+            self._broadcast_raw(
+                beacon.to_bytes(), f"beacon:{self.node_id}:{beacon.counter}"
+            )
+            return beacon
+
+    def start_beaconing(
+        self, interval_s: float = DEFAULT_BEACON_INTERVAL_S
+    ) -> None:
+        """Send a beacon every `interval_s` seconds, in the background
+        (daemon thread). Calling it twice does nothing the second time;
+        `stop_beaconing()` ends it. A failed beacon never kills the
+        node: it is skipped and the next one is still sent."""
+        with self._lock:
+            if self._beacon_thread is not None and self._beacon_thread.is_alive():
+                return
+            self._beacon_stop = threading.Event()
+            stop = self._beacon_stop
+
+            def _loop() -> None:
+                while not stop.wait(interval_s):
+                    try:
+                        self.send_beacon()
+                    except Exception:
+                        continue
+
+            self._beacon_thread = threading.Thread(target=_loop, daemon=True)
+            self._beacon_thread.start()
+
+    def stop_beaconing(self) -> None:
+        """Stop the background beacon thread (see `start_beaconing`)."""
+        with self._lock:
+            if self._beacon_stop is not None:
+                self._beacon_stop.set()
+            thread = self._beacon_thread
+            self._beacon_thread = None
+            self._beacon_stop = None
+        if thread is not None:
+            thread.join(timeout=2)
+
+    def prune_neighbors(self, now: float | None = None) -> list[str]:
+        """Remove neighbors silent for longer than the expiry time (see
+        `NeighborTable`) — and drop their learned encryption keys with
+        them, so automatic encryption stops for a node that is gone.
+        Returns the removed node_ids. Also keeps the plain `neighbors`
+        set in sync with the presence table."""
+        removed = self.presence.prune(now)
+        for node_id in removed:
+            self.neighbors.discard(node_id)
+            self._contact_keys.pop(node_id, None)
+        return removed
+
+    def known_encryption_key(self, node_id: str) -> bytes | None:
+        """The X25519 public key learned from `node_id`'s beacon, or
+        None when the node was never discovered (or has expired)."""
+        return self._contact_keys.get(node_id)
+
+    def _handle_beacon(self, raw: bytes) -> None:
+        """A beacon frame arrived: validate it (signature, counter,
+        rate limit — see `NeighborTable.update`) and, when accepted,
+        record the neighbor and its X25519 key for automatic E2EE. A
+        forged, replayed, or rate-limited beacon is dropped silently.
+        Beacons are never relayed: presence means direct radio range."""
+        try:
+            beacon = Beacon.from_bytes(raw)
+        except ValueError:
+            return
+        self.prune_neighbors()
+        if self.presence.update(beacon) != "accepted":
+            return
+        is_new = beacon.node_id not in self.neighbors
+        self.neighbors.add(beacon.node_id)
+        self._contact_keys[beacon.node_id] = beacon.encryption_pubkey
+        if is_new:
+            self.router.retry_pending(beacon.node_id)
 
     # -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
 

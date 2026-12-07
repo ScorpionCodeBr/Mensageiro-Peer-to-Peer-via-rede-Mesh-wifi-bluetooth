@@ -1,0 +1,396 @@
+"""Tests for v0.5 presence beacons and automatic E2EE key exchange
+(SPEC, section 4.4 and 5.3).
+
+A beacon is a signed "I'm here" frame: neighbors discover each other
+without manual setup, learn each other's X25519 key from the beacon,
+and the first message to a newly discovered neighbor is already
+encrypted. The tests prove the discovery, the expiry, the forgery and
+replay rejection, the rate limit, and the automatic encryption — and
+that the manual out-of-band key still works exactly as before.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import time
+
+import pytest
+
+from rmp.identity import Identity
+from rmp.node import Node
+from rmp.presence import (
+    DEFAULT_BEACON_INTERVAL_S,
+    DEFAULT_MISSED_INTERVALS,
+    MAX_BEACON_BYTES,
+    Beacon,
+    NeighborTable,
+    is_beacon,
+)
+from tests.conftest import make_chain, make_node
+
+
+class FakeClock:
+    """A monotonic clock tests can move forward without sleeping."""
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _small_table(clock: FakeClock, **kwargs) -> NeighborTable:
+    """A neighbor table with a short expiry, so tests do not wait 90 s."""
+    return NeighborTable(
+        beacon_interval_s=10.0, missed_intervals=3, clock=clock, **kwargs
+    )
+
+
+# ---------------------------------------------------------------------------
+# The beacon frame itself
+# ---------------------------------------------------------------------------
+
+def test_beacon_round_trip_and_verify():
+    alice = Identity.generate("Ana")
+    beacon = Beacon.create(alice, counter=1)
+    raw = beacon.to_bytes()
+    assert is_beacon(raw)
+    assert len(raw) < MAX_BEACON_BYTES  # fits a LoRa frame
+    decoded = Beacon.from_bytes(raw)
+    assert decoded == beacon
+    assert decoded.verify()
+    assert decoded.node_id == alice.node_id
+    assert decoded.encryption_pubkey == alice.encryption_public_key_bytes
+    assert decoded.name == "Ana"
+    assert decoded.counter == 1
+
+
+def test_beacon_long_name_still_fits_lora():
+    # A 32-character name is the longest a beacon carries — and the
+    # frame must still fit a 200-byte LoRa frame.
+    alice = Identity.generate("A" * 100)
+    beacon = Beacon.create(alice, counter=1)
+    assert len(beacon.name) == 32
+    assert len(beacon.to_bytes()) < MAX_BEACON_BYTES
+
+
+def test_beacon_tampered_name_fails_verification():
+    alice = Identity.generate("Ana")
+    beacon = Beacon.create(alice, counter=1)
+    forged = dataclasses.replace(beacon, name="Evil")
+    assert not forged.verify()
+    assert forged.to_bytes() != beacon.to_bytes()
+
+
+def test_beacon_from_other_key_is_not_this_node():
+    # A beacon signed by Bob can never claim to be Ana: the node_id is
+    # the hash of the signing key, so it always matches the signer.
+    ana = Identity.generate("Ana")
+    bob = Identity.generate("Bob")
+    beacon = Beacon.create(bob, counter=1)
+    assert beacon.node_id == bob.node_id
+    assert beacon.node_id != ana.node_id
+    assert beacon.verify()  # genuine — as Bob, not as Ana
+
+
+def test_is_beacon_rejects_packets_and_garbage():
+    alice = Identity.generate("Ana")
+    node = make_node("A")
+    packet = node.send_text(node.node_id, "hi")
+    assert not is_beacon(packet.to_bytes())
+    assert not is_beacon(packet.to_cbor())
+    assert not is_beacon(b"")
+    assert not is_beacon(b"not a beacon at all")
+    assert not is_beacon(b'{"version": 1}')
+
+
+# ---------------------------------------------------------------------------
+# Discovery: beacons are heard only in direct radio range
+# ---------------------------------------------------------------------------
+
+def test_beacon_discovery():
+    _medium, a, b, c = make_chain()
+    a.send_beacon()
+    b.send_beacon()
+    c.send_beacon()
+    # B is in range of both A and C: it discovered both.
+    assert a.node_id in b.presence
+    assert c.node_id in b.presence
+    assert b.presence.get(a.node_id).name == "A"
+    assert b.presence.get(a.node_id).encryption_pubkey == (
+        a.identity.encryption_public_key_bytes
+    )
+    assert a.node_id in b.neighbors
+    assert c.node_id in b.neighbors
+    # A discovered B — but NOT C: beacons are never relayed, so
+    # presence means direct radio range only.
+    assert b.node_id in a.presence
+    assert c.node_id not in a.presence
+    assert c.node_id not in a.neighbors
+    # Same for C: it knows B, not A.
+    assert b.node_id in c.presence
+    assert a.node_id not in c.presence
+
+
+def test_beacon_received_returns_beacon():
+    _medium, a, b, _c = make_chain()
+    raw = Beacon.create(a.identity, counter=1).to_bytes()
+    assert b.receive(raw, via="wifi-direct", from_node=a.node_id) == "beacon"
+    assert a.node_id in b.presence
+
+
+# ---------------------------------------------------------------------------
+# Expiry: silence removes the neighbor (and its key)
+# ---------------------------------------------------------------------------
+
+def test_beacon_expiry_after_silence():
+    clock = FakeClock()
+    _medium, a, b, _c = make_chain()
+    # Give B a table with a short expiry, driven by the fake clock.
+    b.presence = NeighborTable(
+        beacon_interval_s=10.0, missed_intervals=3, clock=clock
+    )
+    a.send_beacon()
+    assert a.node_id in b.presence
+    assert b.known_encryption_key(a.node_id) is not None
+    # Two intervals of silence: still listed (expiry is 3 intervals).
+    clock.advance(20.0)
+    assert b.prune_neighbors() == []
+    assert a.node_id in b.presence
+    # Past the third interval: gone — from the table, from the plain
+    # neighbor set, and the learned key is gone with it.
+    clock.advance(11.0)
+    assert b.prune_neighbors() == [a.node_id]
+    assert a.node_id not in b.presence
+    assert a.node_id not in b.neighbors
+    assert b.known_encryption_key(a.node_id) is None
+
+
+def test_expired_neighbor_message_goes_plaintext():
+    clock = FakeClock()
+    _medium, a, b, _c = make_chain()
+    b.presence = NeighborTable(
+        beacon_interval_s=10.0, missed_intervals=3, clock=clock
+    )
+    a.send_beacon()
+    # While A is still listed, B encrypts to it automatically.
+    packet = b.send_text(a.node_id, "secret while known")
+    assert packet.payload.get("encrypted") is True
+    clock.advance(31.0)
+    b.prune_neighbors()
+    # Once A expired, the key is gone and the message goes plaintext.
+    packet2 = b.send_text(a.node_id, "still plaintext")
+    assert packet2.payload.get("encrypted") is False
+
+
+def test_counter_restart_accepted_after_expiry():
+    # A node that restarts resets its counter to 1. Neighbors reject
+    # the restarted beacons while the old entry lives — then accept
+    # them once it expires (at most one expiry period later).
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    assert table.update(Beacon.create(alice, counter=5)) == "accepted"
+    clock.advance(1.0)
+    assert table.update(Beacon.create(alice, counter=1)) == "replay"
+    clock.advance(31.0)
+    table.prune()
+    assert table.update(Beacon.create(alice, counter=1)) == "accepted"
+
+
+# ---------------------------------------------------------------------------
+# Forgery and replay
+# ---------------------------------------------------------------------------
+
+def test_forged_beacon_rejected():
+    _medium, a, b, _c = make_chain()
+    beacon = Beacon.create(a.identity, counter=1)
+    forged = dataclasses.replace(beacon, name="Evil")
+    b.receive(forged.to_bytes(), via="wifi-direct", from_node=a.node_id)
+    assert a.node_id not in b.presence
+    assert a.node_id not in b.neighbors
+
+
+def test_forged_beacon_rejected_by_table():
+    alice = Identity.generate("Ana")
+    table = NeighborTable()
+    forged = dataclasses.replace(Beacon.create(alice, counter=1), counter=2)
+    assert table.update(forged) == "bad-signature"
+    assert alice.node_id not in table
+
+
+def test_replay_rejected():
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    first = Beacon.create(alice, counter=1)
+    assert table.update(first) == "accepted"
+    clock.advance(1.0)
+    # The exact same beacon again: a replay, not a refresh.
+    assert table.update(first) == "replay"
+    clock.advance(1.0)
+    second = Beacon.create(alice, counter=2)
+    assert table.update(second) == "accepted"
+    clock.advance(1.0)
+    # And the old one, after a newer one: still a replay.
+    assert table.update(first) == "replay"
+    assert table.get(alice.node_id).counter == 2
+
+
+def test_replay_at_node_level():
+    _medium, a, b, _c = make_chain()
+    raw = Beacon.create(a.identity, counter=1).to_bytes()
+    b.receive(raw, via="wifi-direct", from_node=a.node_id)
+    b.receive(raw, via="wifi-direct", from_node=a.node_id)
+    assert len(b.presence) == 1
+    assert b.presence.get(a.node_id).counter == 1
+
+
+def test_future_timestamp_rejected():
+    import time as _time
+
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    far_future = int((_time.time() + 3600) * 1_000_000)
+    beacon = Beacon.create(alice, counter=1, timestamp_us=far_future)
+    assert table.update(beacon) == "future-timestamp"
+    assert alice.node_id not in table
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting
+# ---------------------------------------------------------------------------
+
+def test_beacon_rate_limit():
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    assert table.update(Beacon.create(alice, counter=1)) == "accepted"
+    # A new beacon 0.1 s later: dropped before verification.
+    clock.advance(0.1)
+    assert table.update(Beacon.create(alice, counter=2)) == "rate-limited"
+    assert table.get(alice.node_id).counter == 1
+    # After the gap, the same beacon is accepted.
+    clock.advance(0.5)
+    assert table.update(Beacon.create(alice, counter=2)) == "accepted"
+    assert table.get(alice.node_id).counter == 2
+
+
+def test_beacon_rate_limit_at_node_level():
+    _medium, a, b, _c = make_chain()
+    a.send_beacon()  # counter 1: accepted by B
+    a.send_beacon()  # counter 2, immediately after: rate-limited by B
+    assert b.presence.get(a.node_id).counter == 1
+    assert len(b.presence) == 1
+
+
+def test_neighbor_table_max_size():
+    clock = FakeClock()
+    table = NeighborTable(
+        beacon_interval_s=10.0, missed_intervals=3,
+        max_neighbors=1, clock=clock,
+    )
+    first = Identity.generate("One")
+    second = Identity.generate("Two")
+    assert table.update(Beacon.create(first, counter=1)) == "accepted"
+    clock.advance(1.0)
+    assert table.update(Beacon.create(second, counter=1)) == "table-full"
+    assert len(table) == 1
+
+
+# ---------------------------------------------------------------------------
+# Automatic E2EE: the first message to a discovered neighbor is encrypted
+# ---------------------------------------------------------------------------
+
+def test_auto_e2ee_after_discovery():
+    _medium, a, b, c = make_chain()
+    a.send_beacon()
+    b.send_beacon()
+    # A learned B's X25519 key from the beacon — no manual step.
+    assert a.known_encryption_key(b.node_id) == (
+        b.identity.encryption_public_key_bytes
+    )
+    packet = a.send_text(b.node_id, "meet at the shelter, bring water")
+    assert packet.payload.get("encrypted") is True
+    assert "text" not in packet.payload  # ciphertext only, no plaintext
+    received = next(p for p in b.inbox if p.packet_id == packet.packet_id)
+    assert b.decrypt_text(received) == "meet at the shelter, bring water"
+    # A unicast to B is not relayed on to C at all — C never even sees
+    # it. And a node that DOES handle an encrypted packet (as a relay
+    # for a message to someone else) cannot read it: decryption with
+    # the wrong key fails.
+    assert not any(p.packet_id == packet.packet_id for p in c.inbox)
+    to_c = a.send_text(
+        c.node_id, "for C only",
+        encrypt_to=c.identity.encryption_public_key_bytes,
+    )
+    assert to_c.payload.get("encrypted") is True
+    with pytest.raises(Exception):
+        b.decrypt_text(to_c)  # B relayed it, but cannot read it
+
+
+def test_auto_e2ee_only_for_discovered_neighbors():
+    _medium, a, b, c = make_chain()
+    # No beacons: A knows nobody's key, so the message is plaintext
+    # (signed, but readable) — exactly the v0.1 behavior.
+    packet = a.send_text(c.node_id, "plaintext, no key known")
+    assert packet.payload.get("encrypted") is False
+    assert packet.payload.get("text") == "plaintext, no key known"
+
+
+def test_manual_key_still_works():
+    # The out-of-band key (v0.1) still works exactly as before, and it
+    # wins over a beacon-learned key when both exist.
+    _medium, a, b, _c = make_chain()
+    packet = a.send_text(
+        b.node_id, "manual key", encrypt_to=b.identity.encryption_public_key_bytes
+    )
+    assert packet.payload.get("encrypted") is True
+    received = next(p for p in b.inbox if p.packet_id == packet.packet_id)
+    assert b.decrypt_text(received) == "manual key"
+
+
+def test_beacon_discovery_triggers_retry_of_stored_packet():
+    # A sends to C while C is offline; B stores it. When C's beacon
+    # arrives, B retries the stored packet — discovery wakes delivery.
+    medium, a, b, c = make_chain()
+    medium.set_online(c.node_id, False)
+    packet = a.send_text(c.node_id, "waiting for you")
+    assert packet.packet_id in b.store
+    medium.set_online(c.node_id, True)
+    c.send_beacon()
+    assert any(p.packet_id == packet.packet_id for p in c.inbox)
+
+
+# ---------------------------------------------------------------------------
+# Background beaconing
+# ---------------------------------------------------------------------------
+
+def test_start_beaconing_discovers_neighbor():
+    _medium, a, b, _c = make_chain()
+    a.start_beaconing(interval_s=0.05)
+    try:
+        deadline = time.time() + 2.0
+        while a.node_id not in b.presence and time.time() < deadline:
+            time.sleep(0.02)
+        assert a.node_id in b.presence
+    finally:
+        a.stop_beaconing()
+    # Starting twice is a no-op (still one thread, no error).
+    a.start_beaconing(interval_s=0.05)
+    a.start_beaconing(interval_s=0.05)
+    a.stop_beaconing()
+
+
+def test_node_without_medium_beacon_is_harmless():
+    # A node with no radio attached can still "send" a beacon: it goes
+    # nowhere, but nothing crashes and the counter advances.
+    node = Node(Identity.generate("Solo"))
+    beacon = node.send_beacon()
+    assert beacon.counter == 1
+    assert beacon.verify()
+    assert node.send_beacon().counter == 2

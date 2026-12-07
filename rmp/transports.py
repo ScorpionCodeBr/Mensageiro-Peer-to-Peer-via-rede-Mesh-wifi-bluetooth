@@ -15,7 +15,7 @@ REAL:
   messages over sockets. It is the real transport of v0.1.
 
 Real radio transports (real BLE and Wi-Fi Direct, on an Android phone)
-are v0.2 work (see ROADMAP.md). Nothing here pretends they already
+are v0.6 work (see ROADMAP.md). Nothing here pretends they already
 exist: the simulated medium makes the range, latency and loss of each
 technology explicit, so protocol tests are honest.
 

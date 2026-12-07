@@ -1,7 +1,7 @@
-# ResilientMesh Protocol (RMP) Specification — v0.4
+# ResilientMesh Protocol (RMP) Specification — v0.5
 
 > **Status:** working proof of concept. This specification describes what
-> v0.4 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> v0.5 **actually does** — and marks with ⚠️ what it **does not** do yet.
 > Nothing here is a promise: every claim has a test in `tests/` or a
 > demonstration in `scripts/demo_mesh.py`. v0.1 behavior is preserved
 > except where the changelog (section 13) says otherwise.
@@ -171,10 +171,13 @@ crosses at most 5 transmissions (e.g. A→B→C→D→E→F).
 
 ### 4.2 Neighbor discovery
 
-In v0.1, a node knows a neighbor when it **receives something from it** (the
-packet's `origin`). There are no periodic "hello, I'm here" beacons — that is
-v0.2 work. In practice, the demo and tests work because transmission is by
-flooding: there is no need to know the neighbor beforehand.
+A node learns a neighbor in two ways: when it **receives a packet from
+it** (the packet's `origin`, as in v0.1) and — since v0.5 — when it
+**receives its signed presence beacon** (section 4.4). Beacons are how
+a node finds out who is in direct radio range *before* anyone sends a
+message, and how it learns their X25519 keys for automatic encryption.
+Transmission itself still needs no prior discovery (flooding), but
+encryption to a neighbor now does not need a manual step either.
 
 ### 4.3 Store-and-forward
 
@@ -192,6 +195,100 @@ neighbor sent something (discovery) or via an explicit attempt
   gives up, so a later retry can still deliver it.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
+
+### 4.4 Presence beacons and automatic key exchange — v0.5
+
+Before v0.5, two nodes could only exchange messages by hand: there
+was no discovery and no automatic key exchange. Beacons close that
+gap, with pure protocol work — no hardware needed.
+
+#### The beacon frame
+
+A beacon is a **link-layer frame, not a packet** (like the ACK,
+section 6.6): a small signed CBOR map of its own, about 170 bytes with
+a short name, so it fits a 200-byte LoRa frame and a 512-byte BLE
+frame (`rmp/presence.py`).
+
+| Key | Content |
+|---|---|
+| `1` | `"RMP-BEACON"` (marker — a packet has the int `2` here, a fragment has `"RMP-FRAG"`, an ACK has `"RMP-ACK"`) |
+| `2` | Ed25519 public key, 32 raw bytes (the `node_id` is its SHA-256) |
+| `3` | X25519 public key, 32 raw bytes (for receiving encrypted messages) |
+| `4` | counter, strictly increasing per node (starts at 1) |
+| `5` | timestamp, wall-clock microseconds since the Unix epoch |
+| `6` | readable name (display only, at most 32 characters — longer names are truncated) |
+| `7` | Ed25519 signature (64 bytes) over keys 1–6, as canonical CBOR |
+
+#### Rules
+
+* **One hop only.** A beacon is broadcast on all simulated radio
+  transports and heard by nodes in direct range. A node **never
+  retransmits** a beacon it received: relaying one would lie about
+  who is nearby, and the neighbor table would fill with nodes that
+  are hops away. Beacons are not sent over TCP (TCP peers are not
+  radio neighbors).
+* **Periodic.** Default every 30 s (`Node.start_beaconing()` sends
+  them in the background; `Node.send_beacon()` sends one now).
+* **Signed.** A beacon whose signature does not verify, or whose
+  `node_id` does not match its signing key, is discarded.
+* **Replay-proof by counter.** A beacon is accepted only when its
+  counter is strictly larger than the last accepted counter from
+  that node. Replaying an old beacon — or the newest one twice —
+  is rejected. A beacon dated more than 5 minutes in the future is
+  also rejected (clock-skew guard).
+* **Expiry by silence.** A neighbor stays listed while its beacons
+  keep arriving; after 3 missed intervals (default 90 s) of silence
+  it is removed — and its learned X25519 key is removed with it, so
+  automatic encryption stops for a node that is gone. Expiry uses a
+  monotonic clock, so a wall-clock jump cannot expire (or revive)
+  neighbors. Expired entries are pruned when a beacon arrives or is
+  sent, or explicitly with `Node.prune_neighbors()`.
+* **Rate limiting, before verification.** A frame arriving less than
+  0.5 s after the previous frame from the same node is dropped
+  WITHOUT verifying its signature — verification is the expensive
+  part, and a flood of beacons must not keep a node busy verifying
+  forever. That bounds the work per sender; it does not stop a
+  Sybil flood (many fake identities) — nothing in v0.5 does.
+* **Bounded table.** At most 256 neighbors; when full, new nodes are
+  ignored (existing neighbors are never evicted for a stranger).
+
+#### Automatic E2EE
+
+When a beacon is accepted, the node records the sender's X25519 key
+(`Node.known_encryption_key()`). From then on, `send_text` and
+`send_text_reliable` encrypt automatically when no explicit key is
+given: the first message to a newly discovered neighbor is already
+encrypted, with no manual step. An explicit out-of-band key (v0.1)
+still works and always wins. When no key is known at all, the message
+travels readable (signed, but not confidential) — exactly the v0.1
+behavior. A beacon also wakes delivery: a newly discovered neighbor
+triggers a retry of the packets stored for it.
+
+#### What a beacon does NOT prove
+
+* **It does not prove the node is physically near.** It proves that
+  *someone* transmitted a beacon signed by that key, and that this
+  node heard it — directly or through a relay that re-broadcast it.
+  A malicious node can re-broadcast another node's beacon and make
+  distant nodes believe the victim is nearby. Presence is a hint
+  about radio reachability, not a location proof.
+* **It does not prove the name.** The readable name is self-declared
+  and unsigned in any trust sense (it is inside the signature, so it
+  cannot be altered in transit — but anyone can name themselves
+  anything, including "Civil Defense"). Never display a beacon name
+  as an authenticated identity.
+* **It does not stop Sybil attacks.** Generating a new identity is
+  free, so an attacker can announce many fake neighbors and fill the
+  table (bounded at 256) or confuse the user interface. The table
+  bound limits the damage; it does not prevent it.
+* **The counter restarts at 1 when the node restarts.** A neighbor
+  that still holds the old entry rejects the restarted node's
+  beacons until that entry expires — at most one expiry period
+  (90 s) later. Persisting the counter across restarts is future
+  work.
+
+Implementation: `rmp/presence.py`, `rmp/node.py` (beacon handling and
+automatic encryption).
 
 ---
 
@@ -219,14 +316,18 @@ signatures would allow forging an SOS or an official announcement.
   whom** (metadata is not encrypted in v0.1; see SECURITY.md).
 * The envelope travels in the TEXT packet's `payload` (`encrypted: true`).
 
-### 5.3 Key distribution — ⚠️ v0.1 limitation
+### 5.3 Key distribution — automatic for direct neighbors (v0.5)
 
-**There is no PKI or automatic key exchange.** To send encrypted, the
-sender needs the recipient's X25519 public key, obtained **out of band**
-(QR code, prior contact, etc.). In v0.2, nodes will start announcing
-their X25519 public keys in signed presence packets. Unencrypted
-messages keep working normally — signed, but readable by whoever
-retransmits them.
+**There is no PKI.** To send encrypted, the sender needs the
+recipient's X25519 public key — and since v0.5 it usually gets it
+from the recipient's signed presence beacon (section 4.4): a node
+that discovers a neighbor automatically learns its key, and the
+first message to it is already encrypted. The manual out-of-band
+exchange (QR code, prior contact, etc.) still works and is still
+needed for **distant nodes**: beacons travel one hop only, so a node
+three hops away never announces its key to you. Unencrypted messages
+keep working normally — signed, but readable by whoever retransmits
+them.
 
 ---
 
@@ -452,9 +553,14 @@ node.send_location(destino, -16.68, -49.25)   # location
 node.send_sos("socorro", -16.68, -49.25)      # SOS broadcast
 node.decrypt_text(pacote)                     # decrypts encrypted TEXT
 node.retry_pending()                          # retries the stored packets
+node.send_beacon()                            # signed presence beacon (v0.5)
+node.start_beaconing() / node.stop_beaconing()  # periodic beacons (v0.5)
+node.prune_neighbors()                        # drop neighbors silent too long (v0.5)
+node.known_encryption_key(node_id)            # X25519 key learned from a beacon (v0.5)
 node.start_tcp(porta) / node.add_tcp_peer(host, porta)
 node.inbox                                    # delivered messages
 node.neighbors                                # known neighbors
+node.presence                                 # neighbor table with last-seen time (v0.5)
 ```
 
 ---
@@ -515,7 +621,10 @@ Honest list — each item is a real limitation, not a detail:
    (there are other paths), but does not solve it.
 3. **No defense against flooding (DoS).** An attacker can generate valid
    packets en masse and congest the mesh. There is no rate limiting or
-   proof of work in v0.1.
+   proof of work in v0.1 for packets — beacons alone are rate-limited
+   since v0.5 (section 4.4), and the neighbor table is bounded, but a
+   flood of packets or of fake beacon identities (Sybil) is still
+   not stopped.
 4. **No delivery guarantee for small packets and broadcasts.** Without
    mandatory ACK, the sender does not know if they arrived.
    Fragmented unicast packets sent with `send_text_reliable` are the
@@ -526,14 +635,24 @@ Honest list — each item is a real limitation, not a detail:
    long texts cross it only as fragments (section 6.5, up to ~14,900
    characters) — retransmitted when lost (section 6.6), so a long
    message over lossy LoRa usually arrives, but not always.
-7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.2
-   (Android). v0.1 proves the protocol, not the radio.
+7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.6
+   (Android). v0.5 proves the protocol, not the radio.
 8. **Keys without rotation or revocation.** If an official key leaks,
    revocation is manual (update the trust list).
 9. **Clocks not synchronized.** The `timestamp` is informational; there is
    no strong protection against replay of old packets (deduplication
-   covers recent replays — 10,000 ids).
+   covers recent replays — 10,000 ids). Beacons add a counter and a
+   future-timestamp guard (section 4.4), but a node whose clock is
+   wrong can still have its beacons rejected, and a replayed beacon
+   with a fresh counter is only possible with the private key.
 10. **No metadata privacy** (section 5.2).
+11. **Beacons do not prove proximity or identity** (section 4.4): a
+    beacon can be re-broadcast by a third node, the readable name is
+    self-declared, and fake identities are free (Sybil). A beacon
+    proves a key signed a message, nothing more.
+12. **No key exchange with distant nodes.** Beacons travel one hop
+    only: automatic E2EE works for direct neighbors; a node three
+    hops away still needs its key exchanged out of band (section 5.3).
 
 See also `SECURITY.md` (full threat model).
 
@@ -543,8 +662,8 @@ See also `SECURITY.md` (full threat model).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q        # 106 tests
-.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation + reliable delivery
+.venv/bin/python -m pytest -q        # 130 tests
+.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE
 .venv/bin/python -m rmp.cli demo
 ```
 
@@ -577,15 +696,43 @@ rmp/
   transports.py  profiles, simulated medium, real TCP
   payment.py     signed payment intent + queue
   broadcast.py   authenticated official channel
+  presence.py    signed presence beacons + neighbor table + automatic E2EE (v0.5)
   cli.py         command line (keygen, demo, node)
 scripts/demo_mesh.py   mesh demonstration (3 scenarios)
-tests/                 106 pytest tests
+tests/                 130 pytest tests
 docs/SPEC.md           this document
 ```
 
 ---
 
 ## 13. Changelog
+
+### v0.5 (Dec/2026)
+
+* **Signed presence beacons** (`rmp/presence.py`, section 4.4): each
+  node announces itself periodically (default every 30 s) with a
+  signed CBOR frame (~170 bytes, fits LoRa) carrying its Ed25519
+  public key, its X25519 public key, a readable name, a strictly
+  increasing counter and a timestamp. Neighbors discover each other
+  without manual setup; beacons are one hop only (never relayed), so
+  presence means direct radio range. Forged beacons fail the
+  signature, replays fail the counter, beacons from the far future
+  fail the clock-skew guard, and frames arriving faster than 0.5 s
+  from the same node are dropped before verification (rate limiting).
+  Neighbors expire after 3 missed intervals (90 s) of silence, and
+  the learned key expires with them.
+* **Automatic E2EE** (section 5.3): a beacon's X25519 key is recorded
+  on discovery, and `send_text` / `send_text_reliable` encrypt
+  automatically when no explicit key is given — the first message to
+  a newly discovered neighbor is already encrypted. The manual
+  out-of-band key still works and always wins; with no key known,
+  messages stay readable (v0.1 behavior). Keys for distant nodes
+  still need out-of-band exchange (beacons are one hop only).
+* New API: `Node.send_beacon`, `Node.start_beaconing` /
+  `Node.stop_beaconing`, `Node.prune_neighbors`,
+  `Node.known_encryption_key`, `Node.presence`. Demo scenario 6
+  proves discovery (B finds A and C, A never finds C) and automatic
+  encryption (A → B encrypted, B reads it). 130 tests (24 new).
 
 ### v0.4 (Dec/2026)
 

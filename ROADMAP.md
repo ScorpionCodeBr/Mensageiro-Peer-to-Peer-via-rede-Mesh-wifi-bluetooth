@@ -60,23 +60,20 @@ limiting against DoS; no PKI/automatic key exchange.
   crosses is 14,928 characters instead of 19,024.
 * 106 pytest tests, honest SPEC, demo with a lossy-LoRa scenario.
 
-## v0.5 — Presence beacons (next)
-
-Why beacons before real radio: two phones with a real radio but no
-neighbor discovery and no automatic key exchange can only exchange
-messages by hand — a demo, not a network. Beacons unlock both, and
-they are pure protocol work, doable now, without hardware.
+## v0.5 — Presence beacons (✅ ready, Dec/2026)
 
 * **Signed presence beacons** (periodic "I'm here" announcement +
   X25519 public key) — the basis for automatic E2EE key exchange
   and neighbor discovery.
-* Neighbor table with last-seen time and expiry.
+* Neighbor table with last-seen time and expiry (90 s of silence).
 * Automatic E2EE: a node learns the recipient's X25519 key from its
-  beacon instead of needing it out of band.
+  beacon instead of needing it out of band (direct neighbors only —
+  beacons are one hop).
 * Beacon rate limiting and replay protection (signed, with a
-  timestamp window).
+  strictly increasing counter and a future-timestamp guard).
+* 130 pytest tests, honest SPEC, demo with a discovery scenario.
 
-## v0.6 — Real radio (Android)
+## v0.6 — Real radio (Android) (next)
 
 * **Real BLE and Wi-Fi Direct on Android** (demo app):
   discovery, pairing, and packet exchange between two phones without

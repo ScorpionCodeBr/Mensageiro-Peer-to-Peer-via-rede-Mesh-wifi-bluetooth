@@ -1,6 +1,6 @@
-"""RMP v0.4 mesh demo: 3 nodes, multi-hop, SOS, store-and-forward,
-fragmentation over LoRa, and reliable delivery with ACK and
-retransmission.
+"""RMP v0.5 mesh demo: 3 nodes, multi-hop, SOS, store-and-forward,
+fragmentation over LoRa, reliable delivery with ACK and
+retransmission, and presence beacons with automatic E2EE.
 
 Scenario (positions in meters, simulated Wi-Fi Direct with 100 m range):
 
@@ -24,6 +24,10 @@ What the demo shows, in order:
      frames lost) with ACK and retransmission: the receiver ACKs the
      fragments it holds, the sender resends only the missing ones,
      and the message arrives complete (SPEC 6.6).
+  6. Presence beacons (v0.5): the nodes discover each other without
+     manual setup, and the first message from A to a newly discovered
+     neighbor (B) is encrypted automatically — while A never discovers
+     C, because beacons are one-hop only (SPEC 4.4).
 
 Usage:
     python scripts/demo_mesh.py        (or: python -m rmp.cli demo)
@@ -91,7 +95,7 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
 
     ok = True
     print("=" * 64)
-    print("ResilientMesh Protocol (RMP) v0.4 — mesh demo")
+    print("ResilientMesh Protocol (RMP) v0.5 — mesh demo")
     print("=" * 64)
     print("Topology: A (0 m) --- B (60 m) --- C (120 m) | Wi-Fi range: 100 m")
     print("A does NOT reach C directly. The message must go through B.\n")
@@ -212,6 +216,38 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
     ok &= reliable_ok
     print()
 
+    # -- 6. Presence beacons + automatic E2EE (v0.5) ----------------------
+    print("[6] Presence beacons: nodes discover each other, and the first message to a discovered neighbor is encrypted automatically")
+    node_a.send_beacon()
+    node_b.send_beacon()
+    node_c.send_beacon()
+    discovered_by_b = {node_a.node_id, node_c.node_id} <= {
+        info.node_id for info in node_b.presence.all()
+    }
+    a_knows_b = node_b.node_id in node_a.presence
+    a_knows_c = node_c.node_id in node_a.presence  # must be False: 1-hop only
+    pkt6 = node_a.send_text(node_b.node_id, "meet at the shelter, bring water")
+    auto_encrypted = pkt6.payload.get("encrypted") is True
+    received6 = next(
+        (p for p in node_b.inbox if p.packet_id == pkt6.packet_id), None
+    )
+    decrypted6 = node_b.decrypt_text(received6) if received6 is not None else ""
+    presence_ok = (
+        discovered_by_b
+        and a_knows_b
+        and not a_knows_c
+        and auto_encrypted
+        and decrypted6 == "meet at the shelter, bring water"
+    )
+    print(f"    Did B discover A and C? {'YES' if discovered_by_b else 'NO'} | "
+          f"Did A discover B? {'YES' if a_knows_b else 'NO'} | "
+          f"Did A discover C? {'YES (error!)' if a_knows_c else 'NO (correct — beacons are 1-hop only)'}")
+    print(f"    Was A -> B encrypted automatically? {'YES' if auto_encrypted else 'NO'} | "
+          f"Did B read it? {'YES' if decrypted6 == 'meet at the shelter, bring water' else 'NO'} — "
+          f"text: {decrypted6 or '-'}")
+    ok &= presence_ok
+    print()
+
     print("=" * 64)
     print(f"RESULT: {'ALL SCENARIOS PASSED' if ok else 'FAILURE — see above'}")
     print("=" * 64)
@@ -228,6 +264,9 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
         "lora_reliable_ok": reliable_ok,
         "lora_reliable_attempts": result5.attempts,
         "lora_reliable_fragments_sent": result5.fragments_sent,
+        "presence_ok": presence_ok,
+        "auto_e2ee_ok": auto_encrypted
+        and decrypted6 == "meet at the shelter, bring water",
     }
 
 

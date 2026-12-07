@@ -1,4 +1,4 @@
-"""Command-line interface for RMP v0.1.
+"""Command-line interface for RMP v0.5.
 
 Usage:
     python -m rmp.cli keygen --out identity.pem --name "Ana"
@@ -133,7 +133,7 @@ def cmd_node(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="rmp", description="ResilientMesh Protocol (RMP) v0.1"
+        prog="rmp", description="ResilientMesh Protocol (RMP) v0.5"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

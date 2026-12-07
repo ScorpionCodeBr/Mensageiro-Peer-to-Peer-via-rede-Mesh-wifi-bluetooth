@@ -143,11 +143,12 @@ encrypted message. New contributors keep asking how it is used.
   (show the relay seeing only ciphertext).
 - The example runs as written (test it, or add it as a test that executes
   the snippet).
-- States the v0.1 limit plainly: keys must be exchanged out of band
-  (SPEC section 5.3) — no PKI or automatic key announcement yet.
+- States the v0.5 situation plainly: keys are exchanged automatically
+  for direct neighbors (signed presence beacons, SPEC section 4.4),
+  and still out of band for distant nodes (SPEC section 5.3) — no PKI.
 
 ---
 
-*Want something bigger? See [`ROADMAP.md`](ROADMAP.md) (v0.2: real BLE /
-Wi-Fi Direct on Android, signed presence beacons — compact encoding ✅
-done) and open an issue first to discuss the approach before writing code.*
+*Want something bigger? See [`ROADMAP.md`](ROADMAP.md) (v0.6: real BLE /
+Wi-Fi Direct on Android; presence beacons ✅ done in v0.5, compact
+encoding ✅ done) and open an issue first to discuss the approach before writing code.*
