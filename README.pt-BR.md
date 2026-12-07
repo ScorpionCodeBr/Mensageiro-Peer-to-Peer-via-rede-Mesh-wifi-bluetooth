@@ -3,14 +3,18 @@
 <!-- Tagline atraente e de alto impacto -->
 **Um protocolo aberto e descentralizado de rede mesh híbrida (Wi-Fi/Bluetooth/LoRa) para mensageria de emergência, resiliência em desastres naturais e contingência financeira offline.**
 
-> **Status — v0.3 (dez/2026).** O núcleo do protocolo
+> **Status — v0.4 (dez/2026).** O núcleo do protocolo
 > existe e funciona: pacotes assinados, roteamento multi-hop,
 > store-and-forward, cifra de ponta a ponta, canal oficial autenticado e
 > intenção de pagamento assinada — mais a codificação compacta CBOR:
 > uma mensagem curta tem agora ~175 bytes em vez de ~515, então cabe
 > num frame LoRa de 200 bytes, e mensagens longas o atravessam como
-> fragmentos (um texto de 500 caracteres viaja em 5 fragmentos; ver
-> abaixo). Os transportes de rádio (BLE
+> fragmentos (um texto de 500 caracteres viaja em 6 fragmentos; ver
+> abaixo) — e desde a v0.4, fragmentos perdidos são reenviados: o
+> receptor confirma com ACK os fragmentos que já tem (bitmap) e o
+> remetente reenvia só os que faltam, então um texto de 500 caracteres
+> pelo LoRa com perda (10% dos frames perdidos) chega 10 vezes em 10,
+> contra 6 em 10 sem retransmissão. Os transportes de rádio (BLE
 > e LoRa) são **simulados** nesta versão; o único transporte real é TCP
 > sobre localhost. Leia as [limitações honestas](#-limitações-honestas)
 > antes de usar — um protocolo de emergência que exagera é perigoso.
@@ -31,8 +35,8 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 93 testes — todos passam
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward e fragmentação LoRa
+.venv/bin/python -m pytest -q           # 106 testes — todos passam
+.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, fragmentação LoRa e entrega confiável
 ```
 
 A demo mostra 3 nós em linha (A — B — C), em que **A não alcança C
@@ -52,13 +56,14 @@ Dois nós **reais** conversando por TCP (dois terminais):
 
 ---
 
-## 🏛️ Arquitetura (v0.3)
+## 🏛️ Arquitetura (v0.4)
 
 ```
 rmp/
   packet.py      formato do pacote, assinatura, serialização (JSON + CBOR)
   codec.py       codificação compacta CBOR — o pacote com ~175 bytes, cabe no LoRa
   fragment.py    fragmentação com remontagem — pacotes longos pelo LoRa
+  ack.py         ACK por bitmap + reenvio de fragmentos perdidos (v0.4)
   crypto.py      Ed25519 (assinatura) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    chaves do nó; node_id = SHA-256 da chave pública
   router.py      inundação controlada (dedup por id + TTL + store-and-forward)
@@ -121,10 +126,13 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 > (alcance, latência e perda configuráveis) para testar o protocolo.
 > Mensagens curtas agora viajam pelo LoRa simulado como CBOR (~175 bytes
 > em vez de ~515 como JSON), e as longas viajam como fragmentos: um texto
-> de 500 caracteres atravessa o LoRa em 5 fragmentos de no máximo 200
+> de 500 caracteres atravessa o LoRa em 6 fragmentos de no máximo 200
 > bytes, remontados pelo receptor antes do roteamento (maior texto que
-> atravessa: ~19.000 caracteres). Fragmentos perdidos ainda não são
-> reenviados. BLE e Wi-Fi Direct reais (Android) são o restante da
+> atravessa: ~14.900 caracteres). Desde a v0.4, fragmentos perdidos são
+> reenviados: o receptor confirma com ACK os fragmentos que tem e o
+> remetente reenvia só os que faltam (até 3 tentativas), então o mesmo
+> texto de 500 caracteres pelo LoRa com perda chega 10/10 vezes em vez
+> de 6/10. BLE e Wi-Fi Direct reais (Android) são o restante da
 > v0.2 — ver [`ROADMAP.md`](ROADMAP.md).
 
 ---
@@ -132,10 +140,10 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 ## ⚠️ Limitações honestas
 
 1. **BLE/Wi-Fi Direct/LoRa reais não existem nesta versão** — só simulados (e TCP real em localhost).
-2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa, e textos longos viajam como fragmentos (um texto de 500 caracteres atravessa em 5 fragmentos; o maior texto que atravessa tem ~19.000 caracteres). Um fragmento perdido ainda não é reenviado, então uma mensagem longa pelo LoRa com perda pode não chegar.
+2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa, e textos longos viajam como fragmentos (um texto de 500 caracteres atravessa em 6 fragmentos; o maior texto que atravessa tem ~14.900 caracteres). Desde a v0.4, fragmentos perdidos são reenviados (ACK + reenvio só dos que faltam, até 3 tentativas), então uma mensagem longa pelo LoRa com perda geralmente chega — 10/10 no teste medido com 10% de perda — mas nem sempre.
 3. **Sem anonimato contra observador global** — origem, destino e horário viajam legíveis.
-4. **Sem proteção contra nó malicioso que descarta pacotes**, nem contra inundação (DoS) da malha.
-5. **Sem garantia de entrega** — não há ACK obrigatório; o remetente não sabe se a mensagem chegou.
+4. **Sem proteção contra nó malicioso que descarta pacotes**, nem contra inundação (DoS) da malha. Os ACKs não são assinados por desenho (não caberiam num frame LoRa assinados), então um ACK forjado só faz o remetente parar de reenviar mais cedo — o mesmo dano de descartar fragmentos.
+5. **Sem garantia de entrega para pacotes curtos e broadcasts** — não há ACK para eles; o remetente não sabe se chegaram. Só pacotes longos unicast enviados com `send_text_reliable` são reenviados, e desistem após 3 tentativas.
 6. **Pagamento offline não é validado nem liquidado** — só a intenção assinada é registrada (ver acima).
 7. **Troca de chaves E2EE é manual** (fora da banda) na v0.2 — não há PKI nem anúncio automático de chaves.
 

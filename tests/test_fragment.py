@@ -60,17 +60,15 @@ def test_fragmentacao_texto_500_caracteres():
     assert len(cbor) == 676  # the measurement that motivated fragmentation
     assert needs_fragmentation(cbor)
     frags = fragment_bytes(cbor, pkt.packet_id)
-    assert len(frags) == 5  # 676 bytes / 150 bytes per fragment
+    assert len(frags) == 6  # 676 bytes / 118 bytes per fragment (v0.4)
     assert all(len(f) <= MAX_FRAGMENT_BYTES for f in frags)
     assert all(is_fragment(f) for f in frags)
     assert not is_fragment(cbor)  # a whole packet is not a fragment
 
     reassembler = FragmentReassembler()
-    assert reassembler.add(frags[0]) is None  # incomplete
-    assert reassembler.add(frags[1]) is None
-    assert reassembler.add(frags[2]) is None
-    assert reassembler.add(frags[3]) is None
-    rebuilt = reassembler.add(frags[4])
+    for frag in frags[:-1]:
+        assert reassembler.add(frag) is None  # incomplete
+    rebuilt = reassembler.add(frags[-1])
     assert rebuilt == cbor
     # The rebuilt packet decodes and its signature still verifies:
     # the signature covers the whole packet, never the fragments.
@@ -129,10 +127,11 @@ def test_fragmento_corrompido_e_descartado():
     for frag in frags[:2]:
         assert reassembler.add(frag) is None
     assert reassembler.add(corrupt) is None  # corrupt: discarded
-    assert reassembler.add(frags[3]) is None
-    assert reassembler.add(frags[4]) is None
+    for frag in frags[3:-1]:
+        assert reassembler.add(frag) is None
     assert reassembler.pending_count() == 1  # still waiting for fragment 2
-    assert reassembler.add(frags[2]) == cbor  # good copy completes it
+    assert reassembler.add(frags[2]) is None  # good copy arrives...
+    assert reassembler.add(frags[-1]) == cbor  # ...and the last one completes it
 
 
 def test_fragmento_com_indice_invalido_rejeitado():
@@ -190,7 +189,7 @@ def test_remontagem_incompleta_expira():
 def test_limite_de_tamanho_total():
     """A packet whose fragments would exceed the memory budget is rejected."""
     reassembler = FragmentReassembler(max_total_bytes=300)
-    _ident, pkt, cbor = _signed_long_packet(500)  # 676 bytes, 5 fragments
+    _ident, pkt, cbor = _signed_long_packet(500)  # 676 bytes, 6 fragments
     frags = fragment_bytes(cbor, pkt.packet_id)
     assert reassembler.add(frags[0]) is None
     assert reassembler.add(frags[1]) is None  # 300 bytes held now
@@ -253,7 +252,7 @@ def test_texto_longo_atravessa_lora_fragmentado():
 
 
 def test_texto_muito_longo_5000_caracteres():
-    """A 5,000-character text (5,176 bytes as CBOR, 35 fragments) also crosses LoRa."""
+    """A 5,000-character text (5,176 bytes as CBOR, 44 fragments) also crosses LoRa."""
     _medium, a, b = _lora_nodes()
     text = "z" * 5000
     pkt = a.send_text(b.node_id, text)

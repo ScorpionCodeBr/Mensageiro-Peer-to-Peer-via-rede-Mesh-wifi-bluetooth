@@ -6,14 +6,18 @@
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 
-> **Status — v0.3 (Dec/2026).** The protocol core
+> **Status — v0.4 (Dec/2026).** The protocol core
 > exists and works: signed packets, multi-hop routing,
 > store-and-forward, end-to-end encryption, authenticated official
 > channel, and signed payment intent — plus the compact CBOR encoding:
 > a short message is now ~175 bytes instead of ~515, so it fits a
 > 200-byte LoRa frame, and long messages cross it as fragments (a
-> 500-character text travels in 5 fragments; see below). The radio
-> transports (BLE and LoRa)
+> 500-character text travels in 6 fragments; see below) — and since
+> v0.4, lost fragments are retransmitted: the receiver ACKs the
+> fragments it holds (bitmap ACK) and the sender resends only the
+> missing ones, so a 500-character text over lossy LoRa (10% frame
+> loss) arrives 10 times out of 10, against 6 out of 10 without
+> retransmission. The radio transports (BLE and LoRa)
 > are **simulated** in this version; the only real transport is TCP over
 > localhost. Read the [honest limitations](#-honest-limitations) before
 > using it — an emergency protocol that exaggerates is dangerous.
@@ -25,7 +29,7 @@
 | ✅ It is | ❌ It is not |
 |---|---|
 | An open protocol spec + a working Python reference implementation | A finished app you can install on your phone (real Android radio is v0.2) |
-| Signed, multi-hop emergency messaging that works without internet | A replacement for the internet, or a guarantee your message arrives (no ACK yet) |
+| Signed, multi-hop emergency messaging that works without internet | A replacement for the internet, or a guarantee every message arrives (only fragmented unicast over LoRa is retransmitted — see below) |
 | A signed, queued *intent* to pay, for later online settlement | A payment system — no offline double-spend prevention, no settlement |
 | A starting point for co-founders, researchers, and field testers | Production-ready infrastructure for life-or-death use — see [SECURITY.md](SECURITY.md) |
 
@@ -45,8 +49,8 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 93 tests — all passing
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS and store-and-forward
+.venv/bin/python -m pytest -q           # 106 tests — all passing
+.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, LoRa fragmentation + reliable delivery
 ```
 
 The demo shows 3 nodes in a line (A — B — C), where **A cannot reach C
@@ -95,13 +99,14 @@ Two **real** nodes talking over TCP (two terminals):
 
 ---
 
-## 🏛️ Architecture (v0.3)
+## 🏛️ Architecture (v0.4)
 
 ```
 rmp/
   packet.py      packet format, signing, serialization (JSON + CBOR)
   codec.py       compact CBOR encoding — the packet in ~175 bytes, fits LoRa
   fragment.py    fragmentation with reassembly — long packets over LoRa
+  ack.py         bitmap ACK + retransmission of lost fragments (v0.4)
   crypto.py      Ed25519 (signing) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    node keys; node_id = SHA-256 of the public key
   router.py      controlled flooding (dedup by id + TTL + store-and-forward)
@@ -164,21 +169,24 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 > (configurable range, latency, and loss) to test the protocol.
 > Short messages now travel over simulated LoRa as CBOR (~175 bytes
 > instead of ~515 as JSON), and long ones travel as fragments: a
-> 500-character text crosses LoRa in 5 fragments of at most 200 bytes,
+> 500-character text crosses LoRa in 6 fragments of at most 200 bytes,
 > reassembled by the receiver before routing (largest text that
-> crosses: ~19,000 characters). Lost fragments are not retransmitted
-> yet. Real BLE and Wi-Fi Direct (Android) are the remaining v0.2
-> work — see [`ROADMAP.md`](ROADMAP.md).
+> crosses: ~14,900 characters). Since v0.4, lost fragments are
+> retransmitted: the receiver ACKs the fragments it holds and the
+> sender resends only the missing ones (up to 3 attempts), so the
+> same 500-character text over lossy LoRa arrives 10/10 times
+> instead of 6/10. Real BLE and Wi-Fi Direct (Android) are the
+> remaining v0.2 work — see [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## ⚠️ Honest Limitations
 
 1. **Real BLE/Wi-Fi Direct/LoRa do not exist in this version** — only simulated (and real TCP on localhost).
-2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa, and long texts travel as fragments (a 500-character text crosses in 5 fragments; the largest text that crosses is ~19,000 characters). A lost fragment is not retransmitted yet, so a long message over lossy LoRa may not arrive.
+2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa, and long texts travel as fragments (a 500-character text crosses in 6 fragments; the largest text that crosses is ~14,900 characters). Since v0.4, lost fragments are retransmitted (ACK + resend of missing fragments only, up to 3 attempts), so a long message over lossy LoRa usually arrives — 10/10 in the measured test at 10% loss — but not always.
 3. **No anonymity against a global observer** — origin, destination, and time travel in the clear.
-4. **No protection against a malicious node that drops packets**, nor against flooding (DoS) of the mesh.
-5. **No delivery guarantee** — there is no mandatory ACK; the sender does not know if the message arrived.
+4. **No protection against a malicious node that drops packets**, nor against flooding (DoS) of the mesh. ACKs are unsigned by design (they would not fit a LoRa frame signed), so a forged ACK can only make the sender stop retransmitting early — the same damage as dropping fragments.
+5. **No delivery guarantee for small packets and broadcasts** — there is no ACK for them; the sender does not know if they arrived. Only fragmented unicast packets sent with `send_text_reliable` are retransmitted, and they give up after 3 attempts.
 6. **Offline payment is not validated or settled** — only the signed intent is recorded (see above).
 7. **E2EE key exchange is manual** (out-of-band) in v0.2 — no PKI or automatic key announcement.
 

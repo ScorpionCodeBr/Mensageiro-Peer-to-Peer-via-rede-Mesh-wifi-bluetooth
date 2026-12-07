@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rmp"
-version = "0.3.0"
+version = "0.4.0"
 description = "ResilientMesh Protocol (RMP) — hybrid mesh messaging (Wi-Fi/Bluetooth/LoRa) for emergencies"
 readme = "README.md"
 license = "MIT"

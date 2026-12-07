@@ -1,4 +1,4 @@
-"""ResilientMesh Protocol (RMP) — reference implementation v0.3.
+"""ResilientMesh Protocol (RMP) — reference implementation v0.4.
 
 The RMP is an open hybrid mesh messaging protocol (Wi-Fi / Bluetooth /
 LoRa) for emergencies. This is the proof of concept: the protocol core
@@ -8,7 +8,7 @@ is no real radio in this version. See docs/SPEC.md for what is
 implemented and what is not yet.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from rmp.identity import Identity
 from rmp.packet import Packet, PacketType

@@ -21,6 +21,9 @@ Design decisions (read before changing this file):
   | `4` | total number of fragments |
   | `5` | the chunk of the original encoded packet, raw bytes |
   | `6` | CRC32 of the chunk (``zlib.crc32``) |
+  | `7` | destination `node_id`, 32 raw bytes — present for unicast
+          packets (v0.4, so the destination can ACK partial
+          reassemblies), omitted for broadcasts |
 
 * **The signature is checked on the whole packet, not on fragments.**
   The original packet is signed once, as a whole, before it is split.
@@ -35,12 +38,20 @@ Design decisions (read before changing this file):
 * **TTL is a property of the whole packet, not of fragments.** A relay
   reassembles, then routes the packet once, decreasing the TTL by 1 —
   not once per fragment.
-* **No retransmission yet.** If a fragment is lost or corrupt, the
-  reassembly simply waits: the receiver has no way to ask for the
-  missing piece (there is no ACK yet — see ROADMAP.md). A lost
-  fragment means the message does not arrive. Retransmission is
-  future work; this module only makes large packets *possible* on
-  LoRa, not guaranteed.
+* **Retransmission arrived in v0.4.** The receiver ACKs the
+  fragments it holds (bitmap ACK, see ``rmp/ack.py``) and the sender
+  resends only the missing ones. Before v0.4, a lost fragment meant
+  a lost message; the reassembly simply waited and expired. This
+  module still only *reassembles* — the ACK and retry logic lives
+  in ``rmp/ack.py`` and ``rmp/node.py``.
+* **v0.4: the fragment carries its destination.** Key 7 holds the
+  destination `node_id` (32 raw bytes) for unicast packets, so the
+  destination node knows a fragment is for it *before* the packet
+  is reassembled — and can ACK the fragments it already holds
+  (see ``rmp/ack.py``). Broadcast fragments omit key 7: a broadcast
+  has no single receiver to ACK it. The header grew by ~34 bytes,
+  so the payload per fragment shrank from 150 to 118 bytes; a
+  500-character text now takes 6 fragments instead of 5.
 * **DoS limits are part of the design, not an afterthought.** A
   malicious node could send endless first fragments and fill the
   receiver's memory. The reassembler therefore caps the number of
@@ -65,6 +76,7 @@ _FRAG_INDEX = 3
 _FRAG_TOTAL = 4
 _FRAG_DATA = 5
 _FRAG_CRC = 6
+_FRAG_DESTINATION = 7
 
 #: Marker that identifies a fragment (a packet has the int ``2`` here).
 FRAGMENT_MARKER = "RMP-FRAG"
@@ -73,14 +85,16 @@ FRAGMENT_MARKER = "RMP-FRAG"
 MAX_FRAGMENT_BYTES = 200
 
 #: Bytes of original packet carried per fragment. The fragment header
-#: (marker, packet_id, index, total, CRC) costs ~40 bytes, so 150 bytes
-#: of payload keeps every fragment under 200 bytes (verified by
-#: ``fragment_bytes``, which shrinks the chunk and retries if a fragment
-#: ever comes out too large).
-FRAGMENT_PAYLOAD_BYTES = 150
+#: (marker, packet_id, index, total, CRC, destination — v0.4) costs
+#: ~75 bytes, so 118 bytes of payload keeps every fragment under 200
+#: bytes (verified by ``fragment_bytes``, which shrinks the chunk and
+#: retries if a fragment ever comes out too large). The destination
+#: (key 7, 32 raw bytes) is what lets the destination ACK a partial
+#: reassembly — it cost 32 bytes of payload per fragment (150 in v0.3).
+FRAGMENT_PAYLOAD_BYTES = 118
 
-#: Hard cap on fragments per packet. 128 fragments x 150 bytes = 19,200
-#: bytes of encoded packet — about 19,000 characters of text. Anything
+#: Hard cap on fragments per packet. 128 fragments x 118 bytes = 15,104
+#: bytes of encoded packet — about 14,900 characters of text. Anything
 #: larger is not a message, it is a file transfer, and RMP is not that.
 MAX_FRAGMENTS_PER_PACKET = 128
 
@@ -105,6 +119,9 @@ class Fragment:
     index: int  # 0-based position of this fragment
     total: int  # total number of fragments of the original packet
     data: bytes  # this fragment's chunk of the original encoded packet
+    destination: str | None = None  # hex node_id of the destination (v0.4);
+        # None for broadcasts and for fragments created without one —
+        # those can never be ACKed, only reassembled (v0.3 behavior).
 
 
 def _packet_id_to_bytes(packet_id: str) -> bytes:
@@ -117,16 +134,19 @@ def _packet_id_to_bytes(packet_id: str) -> bytes:
 
 def encode_fragment(fragment: Fragment) -> bytes:
     """Encode one fragment as CBOR bytes (fits in a LoRa frame)."""
-    return cbor2.dumps(
-        {
-            _FRAG_MARKER: FRAGMENT_MARKER,
-            _FRAG_PACKET_ID: _packet_id_to_bytes(fragment.packet_id),
-            _FRAG_INDEX: fragment.index,
-            _FRAG_TOTAL: fragment.total,
-            _FRAG_DATA: fragment.data,
-            _FRAG_CRC: zlib.crc32(fragment.data) & 0xFFFFFFFF,
-        }
-    )
+    data: dict = {
+        _FRAG_MARKER: FRAGMENT_MARKER,
+        _FRAG_PACKET_ID: _packet_id_to_bytes(fragment.packet_id),
+        _FRAG_INDEX: fragment.index,
+        _FRAG_TOTAL: fragment.total,
+        _FRAG_DATA: fragment.data,
+        _FRAG_CRC: zlib.crc32(fragment.data) & 0xFFFFFFFF,
+    }
+    if fragment.destination is not None:
+        # Broadcast ("*") has no single destination to ACK: omit it.
+        if fragment.destination != "*":
+            data[_FRAG_DESTINATION] = bytes.fromhex(fragment.destination)
+    return cbor2.dumps(data)
 
 
 def decode_fragment(raw: bytes) -> Fragment:
@@ -136,7 +156,8 @@ def decode_fragment(raw: bytes) -> Fragment:
     a 16-byte packet_id, ``0 <= index < total``, ``1 <= total`` within
     the cap, a chunk no larger than the payload size, and a CRC32 that
     matches the chunk. A corrupt fragment is rejected here — it never
-    reaches the reassembler.
+    reaches the reassembler. Key 7 (destination, v0.4) is optional:
+    when present it must be 32 raw bytes.
     """
     try:
         data = cbor2.loads(raw)
@@ -150,12 +171,17 @@ def decode_fragment(raw: bytes) -> Fragment:
         total = int(data[_FRAG_TOTAL])
         chunk = data[_FRAG_DATA]
         crc = int(data[_FRAG_CRC])
+        destination_raw = data.get(_FRAG_DESTINATION)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid fragment: {exc}") from exc
     if not isinstance(packet_id_raw, bytes) or len(packet_id_raw) != 16:
         raise ValueError("fragment packet_id must be 16 raw bytes")
     if not isinstance(chunk, bytes):
         raise ValueError("fragment data must be bytes")
+    if destination_raw is not None and (
+        not isinstance(destination_raw, bytes) or len(destination_raw) != 32
+    ):
+        raise ValueError("fragment destination must be 32 raw bytes")
     if total < 1 or total > MAX_FRAGMENTS_PER_PACKET:
         raise ValueError(f"fragment total out of range: {total}")
     if index < 0 or index >= total:
@@ -165,7 +191,11 @@ def decode_fragment(raw: bytes) -> Fragment:
     if zlib.crc32(chunk) & 0xFFFFFFFF != crc:
         raise ValueError("fragment CRC mismatch: chunk is corrupt")
     return Fragment(
-        packet_id=packet_id_raw.hex(), index=index, total=total, data=chunk
+        packet_id=packet_id_raw.hex(),
+        index=index,
+        total=total,
+        data=chunk,
+        destination=destination_raw.hex() if destination_raw is not None else None,
     )
 
 
@@ -198,6 +228,7 @@ def fragment_bytes(
     data: bytes,
     packet_id: str,
     max_bytes: int = MAX_FRAGMENT_BYTES,
+    destination: str | None = None,
 ) -> list[bytes]:
     """Split encoded packet `data` into fragments of at most `max_bytes`.
 
@@ -207,6 +238,11 @@ def fragment_bytes(
     ``needs_fragmentation`` first (``Node`` does). The chunk size
     shrinks automatically if a fragment ever comes out too large, so
     the size guarantee holds even for large fragment counts.
+
+    `destination` (v0.4) is the unicast destination `node_id`: it is
+    written into every fragment so the destination can ACK a partial
+    reassembly (see ``rmp/ack.py``). Omit it for broadcasts (no one
+    ACKs a broadcast) or for fragments that never need ACKs.
     """
     if not data:
         raise ValueError("cannot fragment empty data")
@@ -222,7 +258,7 @@ def fragment_bytes(
                 f"{MAX_FRAGMENTS_PER_PACKET}"
             )
         encoded = [
-            encode_fragment(Fragment(packet_id, i, total, chunk))
+            encode_fragment(Fragment(packet_id, i, total, chunk, destination))
             for i, chunk in enumerate(chunks)
         ]
         if all(len(frag) <= max_bytes for frag in encoded) or chunk_size <= 16:
@@ -351,6 +387,20 @@ class FragmentReassembler:
         """How many incomplete reassemblies are held right now."""
         with self._lock:
             return len(self._partials)
+
+    def snapshot(self, packet_id: str) -> tuple[int, frozenset[int]] | None:
+        """What has arrived for one packet: ``(total, {indices})``.
+
+        Used by the ACK sender (v0.4, see ``rmp/ack.py``): the
+        destination reports exactly which fragments it holds, so the
+        sender resends only the missing ones. Returns None when
+        nothing has arrived for this packet (or it already completed).
+        """
+        with self._lock:
+            partial = self._partials.get(packet_id)
+            if partial is None:
+                return None
+            return (partial.total, frozenset(partial.chunks))
 
     def _bytes_held_locked(self) -> int:
         return sum(partial.bytes_held() for partial in self._partials.values())

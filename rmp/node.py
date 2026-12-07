@@ -17,11 +17,29 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from typing import Callable
 
 from rmp import crypto
+from rmp.ack import (
+    DEFAULT_ACK_WAIT_S,
+    DEFAULT_MAX_ATTEMPTS,
+    MAX_SEEN_ACKS,
+    Ack,
+    AckTracker,
+    DeliveryResult,
+    decode_ack,
+    encode_ack,
+    is_ack,
+)
 from rmp.broadcast import OfficialChannel  # noqa: F401  (re-exported for convenience)
-from rmp.fragment import FragmentReassembler, fragment_bytes, is_fragment, needs_fragmentation
+from rmp.fragment import (
+    FragmentReassembler,
+    decode_fragment,
+    fragment_bytes,
+    is_fragment,
+    needs_fragmentation,
+)
 from rmp.identity import Identity
 from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
 from rmp.router import Router
@@ -33,6 +51,11 @@ from rmp.transports import (
     SimulatedMedium,
     TransportProfile,
 )
+
+#: How many completed fragmented packets a node remembers (to answer
+#: a late duplicate fragment with a full ACK instead of starting a
+#: pointless new reassembly — see `_handle_fragment`).
+MAX_COMPLETED_FRAGMENTS = 256
 
 
 class Node:
@@ -58,6 +81,20 @@ class Node:
         # Fragments of large packets arriving over LoRa are reassembled
         # here, before the router sees anything (see fragment.py).
         self._reassembler = FragmentReassembler()
+        # ACKs for fragmented packets this node sent reliably
+        # (v0.4, see ack.py): which fragments the receiver confirmed.
+        self._ack_tracker = AckTracker()
+        # ACK frames already seen, as (packet_id, bitmap) — a node
+        # forwards each distinct ACK once (flood deduplication).
+        self._seen_acks: dict[tuple[str, bytes], None] = {}
+        # Fragmented packets already completed and delivered, as
+        # packet_id -> total fragments. A late duplicate fragment
+        # (the sender never saw our "complete" ACK) gets a full ACK
+        # back instead of starting a new reassembly.
+        self._completed_fragments: dict[str, int] = {}
+        # Last bitmap ACKed per packet, so a duplicate fragment does
+        # not trigger a repeat ACK with the same information.
+        self._last_ack_sent: dict[str, frozenset[int]] = {}
         # RLock (not a plain Lock): transmission is synchronous and a packet
         # can come back to this same node during its own send (A→B→A); with
         # a plain Lock that would deadlock forever; with an RLock, the same
@@ -109,33 +146,173 @@ class Node:
             self.router.mark_seen(packet.packet_id)
             return self._transmit(packet)
 
+    def _text_payload(self, text: str, encrypt_to: bytes | None) -> dict:
+        """Payload of a TEXT packet (shared by send_text and
+        send_text_reliable). If `encrypt_to` is the recipient's X25519
+        public key, the text is encrypted end to end (only the
+        recipient can read it). Without it, the text travels readable
+        to any node that relays it — signed, but not confidential.
+        (In v0.1, contacts' X25519 keys must be exchanged out of
+        band; see SPEC, section 5.3.)"""
+        if encrypt_to is not None:
+            envelope = crypto.encrypt_for(encrypt_to, text.encode("utf-8"))
+            return {
+                "encrypted": True,
+                "ephemeral_pubkey": base64.b64encode(envelope["ephemeral_pubkey"]).decode(),
+                "nonce": base64.b64encode(envelope["nonce"]).decode(),
+                "ciphertext": base64.b64encode(envelope["ciphertext"]).decode(),
+            }
+        return {"encrypted": False, "text": text}
+
     def send_text(
         self,
         destination: str,
         text: str,
         encrypt_to: bytes | None = None,
     ) -> Packet:
-        """Send a text message to a node.
-
-        If `encrypt_to` is the recipient's X25519 public key, the text
-        is encrypted end to end (only the recipient can read it). Without
-        it, the text travels readable to any node that relays it — signed,
-        but not confidential. (In v0.1, contacts' X25519 keys must be
-        exchanged out of band; see SPEC, section 5.3.)
-        """
-        if encrypt_to is not None:
-            envelope = crypto.encrypt_for(encrypt_to, text.encode("utf-8"))
-            payload = {
-                "encrypted": True,
-                "ephemeral_pubkey": base64.b64encode(envelope["ephemeral_pubkey"]).decode(),
-                "nonce": base64.b64encode(envelope["nonce"]).decode(),
-                "ciphertext": base64.b64encode(envelope["ciphertext"]).decode(),
-            }
-        else:
-            payload = {"encrypted": False, "text": text}
+        """Send a text message to a node (best-effort: no ACK, no
+        retransmission — see `send_text_reliable` for the reliable
+        variant over LoRa)."""
+        payload = self._text_payload(text, encrypt_to)
         packet = self._create_packet(PacketType.TEXT, destination, payload)
         self._send(packet)
         return packet
+
+    def send_text_reliable(
+        self,
+        destination: str,
+        text: str,
+        encrypt_to: bytes | None = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        ack_wait_s: float = DEFAULT_ACK_WAIT_S,
+    ) -> tuple[Packet, DeliveryResult]:
+        """Send a text message with ACK and retransmission over LoRa
+        (v0.4, SPEC section 6.6). Returns ``(packet, result)``.
+
+        The receiver ACKs the fragments it holds (bitmap ACK); this
+        node resends only the missing ones, up to `max_attempts`
+        rounds with exponential backoff (`ack_wait_s`, doubled each
+        round). After the last attempt it gives up, reports which
+        fragments are still missing, and stores the packet in
+        store-and-forward for a later `retry_pending()`.
+
+        Only fragmented unicast packets over LoRa take the reliable
+        path. Anything else — no LoRa transport, or a packet that
+        fits in one LoRa frame — is sent best-effort exactly like
+        `send_text`, and the result says so (`delivered` False with
+        a note): a single frame has no fragments to retransmit, and
+        there is nothing to ACK that the sender does not already know.
+        """
+        payload = self._text_payload(text, encrypt_to)
+        packet = self._create_packet(PacketType.TEXT, destination, payload)
+        result = self.send_reliable(
+            packet, max_attempts=max_attempts, ack_wait_s=ack_wait_s
+        )
+        return packet, result
+
+    def send_reliable(
+        self,
+        packet: Packet,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        ack_wait_s: float = DEFAULT_ACK_WAIT_S,
+    ) -> DeliveryResult:
+        """Reliably send an already built (signed) packet over LoRa.
+
+        The reliable path only applies when the packet needs
+        fragmentation on a LoRa transport; otherwise the packet is
+        sent best-effort (see `send_text_reliable`). The tracker entry
+        is created *before* the first transmission: on the simulated
+        medium, ACKs arrive synchronously while transmitting, so a
+        tracker created afterwards would miss them.
+        """
+        lora = next((p for p in self.profiles if p.name == LORA.name), None)
+        if lora is None or self.medium is None:
+            self._send(packet)
+            return DeliveryResult(
+                packet.packet_id, False, 0, 0,
+                note="no LoRa transport: sent best-effort, delivery unknown",
+            )
+        cbor = packet.to_cbor()
+        if not needs_fragmentation(cbor, lora.max_payload_bytes):
+            self._send(packet)
+            return DeliveryResult(
+                packet.packet_id, False, 0, 0,
+                note="packet fits one LoRa frame: sent best-effort, delivery unknown",
+            )
+        fragments = fragment_bytes(
+            cbor,
+            packet.packet_id,
+            lora.max_payload_bytes,
+            destination=packet.destination,
+        )
+        total = len(fragments)
+        self.router.mark_seen(packet.packet_id)
+        self._ack_tracker.expect(packet.packet_id, total)
+        fragments_sent = 0
+        attempts_used = 0
+        try:
+            for attempt in range(1, max_attempts + 1):
+                attempts_used = attempt
+                missing = self._ack_tracker.missing(packet.packet_id)
+                if not missing:
+                    break
+                self._transmit_fragments(
+                    lora, fragments, missing, packet.packet_id
+                )
+                fragments_sent += len(missing)
+                if self._ack_tracker.is_complete(packet.packet_id):
+                    break
+                # Wait for ACKs before the next round. On the
+                # synchronous simulated medium they already arrived
+                # during transmission; the pause is for real-time
+                # transports, where a frame takes time to travel.
+                # No pause after the last attempt: there is no next round.
+                if attempt < max_attempts:
+                    time.sleep(ack_wait_s * (2 ** (attempt - 1)))
+            if self._ack_tracker.is_complete(packet.packet_id):
+                return DeliveryResult(
+                    packet.packet_id, True, attempts_used, fragments_sent
+                )
+            missing = self._ack_tracker.missing(packet.packet_id)
+            # Give up: keep the packet in store-and-forward so a later
+            # retry_pending() can try again when the destination
+            # reappears, instead of dropping it silently.
+            stored = self.store.add(packet)
+            return DeliveryResult(
+                packet.packet_id,
+                False,
+                attempts_used,
+                fragments_sent,
+                missing=missing,
+                stored=stored,
+                note=(
+                    f"gave up after {max_attempts} attempts; "
+                    f"{len(missing)} of {total} fragments unconfirmed"
+                ),
+            )
+        finally:
+            self._ack_tracker.forget(packet.packet_id)
+
+    def _transmit_fragments(
+        self,
+        profile: TransportProfile,
+        fragments: list[bytes],
+        indices: list[int],
+        packet_id: str,
+    ) -> set[str]:
+        """Transmit only the selected fragments on one transport.
+
+        Used by the reliable sender: round 1 sends all fragments,
+        later rounds send only the ones the receiver has not ACKed.
+        Returns the node_ids that received at least one fragment.
+        """
+        reached: set[str] = set()
+        if self.medium is not None:
+            for index in indices:
+                reached |= self.medium.transmit(
+                    self.node_id, profile, fragments[index], packet_id
+                )
+        return reached
 
     def send_location(
         self, destination: str, latitude: float, longitude: float, note: str = ""
@@ -184,31 +361,145 @@ class Node:
         """Receive raw bytes from a transport and hand them to the router.
 
         Returns the router's decision ("delivered", "relayed", "stored",
-        "duplicate", "invalid", "dropped") or "fragment" when a fragment
-        arrived but the packet is not complete yet. Malformed packets or
-        ones with an invalid signature are discarded silently — no reply
-        to the sender, so as not to give information to attackers.
+        "duplicate", "invalid", "dropped"), "fragment" when a fragment
+        arrived but the packet is not complete yet, or "ack" when an ACK
+        frame arrived. Malformed packets or ones with an invalid
+        signature are discarded silently — no reply to the sender, so
+        as not to give information to attackers.
         """
         with self._lock:
-            # Fragments first: reassemble the whole packet before the
+            # ACK frames first: they are not packets — record them
+            # (sender side) and flood them onward (see _handle_ack).
+            if is_ack(raw):
+                self._handle_ack(raw)
+                return "ack"
+            # Fragments: reassemble the whole packet before the
             # router sees anything. The signature is verified on the
             # reassembled packet, never on a single fragment.
             if is_fragment(raw):
-                completed = self._reassembler.add(raw)
-                if completed is None:
-                    return "fragment"
-                raw = completed
+                return self._handle_fragment(raw, from_node)
             try:
                 packet = Packet.from_bytes(raw)
             except ValueError:
                 return "invalid"
-            if from_node:
-                is_new = from_node not in self.neighbors
-                self.neighbors.add(from_node)
-                if is_new:
-                    # A neighbor (re)appeared: try delivering what was stored for it.
-                    self.router.retry_pending(from_node)
-            return self.router.handle(packet)
+            return self._handle_packet(packet, from_node)
+
+    def _note_neighbor(self, from_node: str | None) -> None:
+        """Record that `from_node` spoke to us. A neighbor that
+        (re)appears is a chance to deliver what was stored for it."""
+        if not from_node:
+            return
+        is_new = from_node not in self.neighbors
+        self.neighbors.add(from_node)
+        if is_new:
+            self.router.retry_pending(from_node)
+
+    def _handle_packet(self, packet: Packet, from_node: str | None) -> str:
+        """A fully decoded packet: note the neighbor, then route it."""
+        self._note_neighbor(from_node)
+        return self.router.handle(packet)
+
+    # -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
+
+    def _broadcast_raw(self, raw: bytes, packet_id: str) -> None:
+        """Transmit raw bytes (an ACK frame) on all simulated
+        transports. ACK deliveries are recorded by the medium under
+        the original packet_id, like the fragments they answer."""
+        if self.medium is not None:
+            for profile in self.profiles:
+                if len(raw) > profile.max_payload_bytes:
+                    continue  # never send a frame a transport cannot carry
+                self.medium.transmit(self.node_id, profile, raw, packet_id)
+
+    def _remember_ack(self, key: tuple[str, bytes]) -> None:
+        """Remember a forwarded ACK (bounded flood deduplication)."""
+        self._seen_acks[key] = None
+        while len(self._seen_acks) > MAX_SEEN_ACKS:
+            self._seen_acks.pop(next(iter(self._seen_acks)))
+
+    def _send_ack(self, ack: Ack) -> None:
+        """Send an ACK frame for a fragmented packet (partial or
+        complete). Marks it as seen first, so the copy that comes back
+        through the flood is not forwarded again by this node."""
+        self._remember_ack((ack.packet_id, ack.bitmap()))
+        self._broadcast_raw(encode_ack(ack), ack.packet_id)
+
+    def _handle_ack(self, raw: bytes) -> None:
+        """An ACK frame arrived: record it if it answers a packet this
+        node sent reliably, then flood it onward once — unless this
+        node is its final recipient (it originated the packet) or its
+        TTL is spent. A malformed ACK is ignored silently; a duplicate
+        ACK (same packet, same bitmap) is ignored too."""
+        try:
+            ack = decode_ack(raw)
+        except ValueError:
+            return
+        key = (ack.packet_id, ack.bitmap())
+        if key in self._seen_acks:
+            return  # already forwarded this exact ACK
+        self._remember_ack(key)
+        self._ack_tracker.record(ack)
+        if ack.packet_id in self._ack_tracker:
+            return  # I originated the packet: the ACK ends here
+        if ack.ttl <= 1:
+            return  # last hop: no further forwarding
+        self._broadcast_raw(encode_ack(ack.forwarded()), ack.packet_id)
+
+    # -- fragments (v0.4 ACKs) ------------------------------------------------
+
+    def _remember_completed(self, packet_id: str, total: int) -> None:
+        """Remember a completed fragmented packet (bounded), so a late
+        duplicate fragment gets a full ACK back instead of starting a
+        pointless new reassembly."""
+        self._completed_fragments[packet_id] = total
+        while len(self._completed_fragments) > MAX_COMPLETED_FRAGMENTS:
+            self._completed_fragments.pop(next(iter(self._completed_fragments)))
+
+    def _handle_fragment(self, raw: bytes, from_node: str | None) -> str:
+        """A fragment arrived. Returns "fragment" while the packet is
+        incomplete, or the router's decision once it completes."""
+        try:
+            fragment = decode_fragment(raw)
+        except ValueError:
+            return "fragment"  # corrupt fragment: silently ignored
+        # The destination already has this packet: the fragment is a
+        # resend whose "complete" ACK was lost. Answer with a full
+        # ACK instead of starting a new reassembly.
+        if fragment.packet_id in self._completed_fragments:
+            total = self._completed_fragments[fragment.packet_id]
+            self._send_ack(
+                Ack(fragment.packet_id, total, frozenset(range(total)))
+            )
+            return "fragment"
+        completed = self._reassembler.add(raw)
+        if completed is None:
+            # Partial: if this fragment is for us, ACK what we hold
+            # — but only when the bitmap changed, so a duplicate
+            # fragment does not trigger a repeat ACK.
+            if fragment.destination == self.node_id:
+                snapshot = self._reassembler.snapshot(fragment.packet_id)
+                if snapshot is not None:
+                    total, received = snapshot
+                    if self._last_ack_sent.get(fragment.packet_id) != received:
+                        self._send_ack(Ack(fragment.packet_id, total, received))
+                        self._last_ack_sent[fragment.packet_id] = received
+            return "fragment"
+        try:
+            packet = Packet.from_bytes(completed)
+        except ValueError:
+            return "invalid"
+        if packet.destination == self.node_id:
+            # Remember the completion, then confirm it: the sender
+            # stops retransmitting as soon as this ACK arrives.
+            self._remember_completed(packet.packet_id, fragment.total)
+            self._send_ack(
+                Ack(
+                    packet.packet_id,
+                    fragment.total,
+                    frozenset(range(fragment.total)),
+                )
+            )
+        return self._handle_packet(packet, from_node)
 
     def _deliver(self, packet: Packet) -> None:
         """Local delivery: store in the inbox and notify the application."""
@@ -240,7 +531,10 @@ class Node:
                     profile_raw, profile.max_payload_bytes
                 ):
                     for frag in fragment_bytes(
-                        profile_raw, packet.packet_id, profile.max_payload_bytes
+                        profile_raw,
+                        packet.packet_id,
+                        profile.max_payload_bytes,
+                        destination=packet.destination,
                     ):
                         reached |= self.medium.transmit(
                             self.node_id, profile, frag, packet.packet_id

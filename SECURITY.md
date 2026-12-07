@@ -1,4 +1,4 @@
-# Security Policy — ResilientMesh Protocol (RMP) v0.1
+# Security Policy — ResilientMesh Protocol (RMP) v0.4
 
 ## Threat model (what the protocol protects against)
 
@@ -24,6 +24,14 @@ Read carefully — this is as important as the table above:
 2. **Malicious node that drops packets.** An intermediary can silently
    swallow messages. Flooding mitigates this (there are other paths),
    but there is no detection or punishment of nodes that drop packets.
+   Since v0.4 this includes **forged ACKs**: ACK frames are unsigned
+   by design (a signed ACK would not fit a 200-byte LoRa frame), so
+   an attacker can send a fake "complete" ACK and make the sender
+   stop retransmitting early. That is the same damage as dropping
+   fragments, and no worse: a forged ACK can never forge, alter, or
+   deliver a message — the message itself stays signed end to end.
+   Authenticating ACKs (lightweight per-link key) is on the roadmap
+   (v0.7).
 3. **Denial of service (DoS).** No rate limiting, proof of work,
    or reputation. An attacker with a radio can flood the mesh with
    valid packets and congest the network.
@@ -66,5 +74,5 @@ deadline (90 days) before disclosing publicly.
 * In a real emergency, confirm critical information (escape routes,
   shelters) from more than one source — an authenticated announcement
   proves the origin, not that the information is still current.
-* Do not use v0.1 as the only line of communication in a life-threatening
+* Do not use v0.4 as the only line of communication in a life-threatening
   situation: it is a proof of concept, without field tests on real radio.

@@ -26,10 +26,22 @@ in `pyproject.toml`), new `tests/test_cli.py` (no CLI tests exist yet).
 - `python -m rmp.cli --help` still lists the `keygen`, `demo`, and `node` subcommands.
 - A test in `tests/test_cli.py` asserts the version output.
 
-## 2. Implement ACK delivery confirmation
+## 2. ~~Implement ACK delivery confirmation~~ ✅ DONE in v0.4
 
 **Why:** v0.1 has no delivery guarantee — the sender never knows if a
-message arrived (`docs/SPEC.md`, sections 4.1 and 10). The `ACK` packet
+message arrived (`docs/SPEC.md`, sections 4.1 and 10).
+
+**What was built instead of the original plan:** the original plan
+below proposed *signed ACK packets* — but a signed ACK does not fit a
+200-byte LoRa frame, so v0.4 implemented ACKs as tiny *unsigned
+link-layer frames* with a bitmap of received fragments
+(`rmp/ack.py`, `docs/SPEC.md` section 6.6), flooded like everything
+else. A forged ACK can only suppress retransmission (the same damage
+as dropping packets); it can never forge a message. The remaining
+work — authenticating ACKs with a lightweight per-link key — is on
+the roadmap (v0.7).
+
+**Original plan (kept for history):** the `ACK` packet
 type already exists and its payload is already specified, but nothing
 sends or handles one. This is the first step of the v0.2 roadmap item
 "ACK and delivery confirmation".
@@ -78,10 +90,10 @@ now fit a 200-byte LoRa frame. The measured size table is in
 
 **Also done since:** fragmentation with reassembly (`rmp/fragment.py`,
 SPEC section 6.5) — a 500-character text (676 bytes as CBOR) now
-crosses LoRa in 5 fragments, and the largest text that crosses is
-19,024 characters. The remaining gap is retransmission of lost
-fragments (no ACK yet) — see [`ROADMAP.md`](ROADMAP.md); that is a
-bigger task, discuss it in an issue first.
+crosses LoRa in 6 fragments, and the largest text that crosses is
+14,928 characters — and retransmission of lost fragments
+(`rmp/ack.py`, SPEC section 6.6, v0.4): the receiver ACKs the
+fragments it holds and the sender resends only the missing ones.
 
 ## 5. Add a `--seed` flag to the demo command
 

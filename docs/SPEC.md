@@ -1,7 +1,7 @@
-# ResilientMesh Protocol (RMP) Specification — v0.3
+# ResilientMesh Protocol (RMP) Specification — v0.4
 
 > **Status:** working proof of concept. This specification describes what
-> v0.3 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> v0.4 **actually does** — and marks with ⚠️ what it **does not** do yet.
 > Nothing here is a promise: every claim has a test in `tests/` or a
 > demonstration in `scripts/demo_mesh.py`. v0.1 behavior is preserved
 > except where the changelog (section 13) says otherwise.
@@ -72,7 +72,7 @@ Ed25519 signature included):
 | SOS `"help"` (broadcast) | 434 B | 146 B | ✅ yes |
 | LOCATION (unicast, no note) | 539 B | 196 B | ✅ yes |
 | BROADCAST (official) | 480 B | 158 B | ✅ yes |
-| TEXT, 500 characters | 1,014 B | 676 B | ✅ yes — 5 fragments of at most 200 B each (section 6.5) |
+| TEXT, 500 characters | 1,014 B | 676 B | ✅ yes — 6 fragments of at most 200 B each (section 6.5) |
 
 How the size is achieved (a CBOR map with integer keys 1–9):
 
@@ -110,7 +110,7 @@ Two things are deliberately NOT in the CBOR map:
 | `SOS` | `{"text": "...", "latitude"?: float, "longitude"?: float}` | Distress call. Always broadcast (`destination: "*"`). |
 | `BROADCAST` | `{"text": "...", "category": "...", "official": true}` | Authenticated official announcement (section 9). `category`: `alerta`, `abrigo`, `rota de fuga`, `fim do alerta`. |
 | `PAYMENT_INTENT` | `{"intent": {...}}` | Signed payment intent (section 8). |
-| `ACK` | `{"packet_id": "..."}` | Delivery confirmation (reserved; v0.1 does not require it). |
+| `ACK` | `{"packet_id": "..."}` | Delivery confirmation packet (reserved; v0.4 uses link-layer ACK *frames* for fragment retransmission instead — section 6.6 — and this packet type stays reserved for future end-to-end delivery confirmation). |
 
 ---
 
@@ -163,8 +163,11 @@ crosses at most 5 transmissions (e.g. A→B→C→D→E→F).
   (neighborhood, small town, shelter), it is acceptable. Protocols with a
   routing table (BATMAN, OLSR, Babel) are the next step — see ROADMAP.md.
 * There is no "best route" choice: there is only "it arrives by some path".
-* There is no delivery guarantee without ACK: the sender does not know
-  whether the message arrived, unless the recipient replies.
+* There is no delivery guarantee for small packets or broadcasts:
+  the sender does not know whether they arrived. Fragmented unicast
+  packets sent with `send_text_reliable` are the exception: the
+  receiver ACKs them and the sender resends the missing fragments
+  (section 6.6).
 
 ### 4.2 Neighbor discovery
 
@@ -183,8 +186,10 @@ neighbor sent something (discovery) or via an explicit attempt
 * Time to live: 24 h (configurable). Capacity: 500 packets; when full, it
   discards the oldest (FIFO).
 * Optional persistence in a JSON file (survives restarting the node).
-* This is **not** guaranteed delivery: it is "try again later". Without
-  ACK, nobody should assume the message arrived.
+* This is **not** guaranteed delivery: it is "try again later". For
+  fragmented unicast packets, `send_text_reliable` adds ACKs and
+  retransmission on top (section 6.6) and stores the packet when it
+  gives up, so a later retry can still deliver it.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 
@@ -269,10 +274,11 @@ The tests `test_lora_cbor_cabe_na_v02` and `test_lora_cbor_sos_chega`
 prove the delivery.
 
 **What is still not fixed:** a single *frame* is still 200 bytes —
-fragmentation works around that, it does not change it. And a lost
-fragment is not retransmitted yet (section 6.5), so a long message
-over lossy LoRa may not arrive. Nothing here uses a real LoRa radio
-yet — the transport is simulated.
+fragmentation works around that, it does not change it. Lost fragments
+are now retransmitted (section 6.6), so a long message over lossy LoRa
+usually arrives — but "usually" is not "always": after 3 attempts the
+sender gives up. Nothing here uses a real LoRa radio yet — the
+transport is simulated.
 
 ### 6.4 Note on TCP and store-and-forward
 
@@ -298,8 +304,11 @@ router sees it.
 | `2` | `packet_id` of the original packet, 16 raw bytes |
 | `3` | fragment index (0-based) |
 | `4` | total number of fragments |
-| `5` | the chunk of the original encoded packet, raw bytes (at most 150) |
+| `5` | the chunk of the original encoded packet, raw bytes (at most 118) |
 | `6` | CRC32 of the chunk |
+| `7` | destination `node_id`, 32 raw bytes — present for unicast packets
+(v0.4, so the destination can ACK a partial reassembly), omitted for
+broadcasts |
 
 Rules:
 
@@ -321,19 +330,112 @@ Rules:
   completion, the partial reassembly is discarded and its memory freed.
 * **DoS limits.** At most 16 simultaneous incomplete reassemblies,
   at most 1,000,000 bytes held in total, at most 128 fragments per
-  packet (128 × 150 bytes = 19,200 bytes of encoded packet — about
-  **19,000 characters of text**, measured: a 19,024-character text
+  packet (128 × 118 bytes = 15,104 bytes of encoded packet — about
+  **14,900 characters of text**, measured: a 14,928-character text
   crosses simulated LoRa; a 5,000-character text is 5,176 bytes as
-  CBOR, 35 fragments). When the reassembler is full, fragments of a
+  CBOR, 44 fragments). When the reassembler is full, fragments of a
   new packet are ignored — existing reassemblies are never dropped to
   make room for a stranger.
-* **No retransmission yet.** If a fragment is lost or corrupt, the
-  reassembly waits for a good copy that never comes, then expires.
-  The sender does not know (no ACK yet — see ROADMAP.md). So a long
+* **Retransmission (v0.4, section 6.6).** A lost fragment no longer
+  means a lost message for unicast packets sent with
+  `send_text_reliable`: the destination ACKs the fragments it holds
+  and the sender resends only the missing ones. Before v0.4, a long
   message over *lossy* LoRa (the real profile loses ~10% of frames)
-  often does not arrive: with 5 fragments, the chance of losing at
-  least one is ~40%. Fragmentation makes long messages *possible* on
-  LoRa, not guaranteed — retransmission is the next step.
+  often did not arrive: with 6 fragments, the chance of losing at
+  least one is ~47%. Measured over 10 seeds at 10% loss, best-effort
+  delivery of a 500-character text was 6/10; with retransmission it
+  was 10/10. Fragmentation makes long messages *possible* on LoRa;
+  retransmission makes them *likely* — not guaranteed: after 3
+  attempts the sender gives up (and stores the packet for later).
+
+---
+
+## 6.6 ACK and retransmission of lost fragments — v0.4
+
+When a node sends a fragmented unicast packet reliably
+(`Node.send_text_reliable`, `Node.send_reliable`), the receiver
+answers with **ACK frames** and the sender resends only the missing
+fragments (`rmp/ack.py`).
+
+### The ACK frame
+
+An ACK is a **link-layer frame, not a packet**: a signed packet is
+~175 bytes before any payload, so a signed ACK carrying a bitmap
+would not fit a 200-byte LoRa frame. The ACK is a tiny unsigned CBOR
+map — 51 bytes even for the maximum 128 fragments:
+
+| Key | Content |
+|---|---|
+| `1` | `"RMP-ACK"` (marker — a packet has the int `2` here, a fragment has `"RMP-FRAG"`) |
+| `2` | `packet_id` of the original packet, 16 raw bytes |
+| `3` | total number of fragments |
+| `4` | bitmap of received fragments, raw bytes (bit `i` set = fragment `i` held; 128 fragments need 16 bytes) |
+| `5` | TTL (remaining hops, decreased on each forward, maximum 5) |
+
+### Why a bitmap, and why unsigned
+
+* **Bitmap, not cumulative ACK.** A cumulative ACK ("I have everything
+  up to fragment N") forces resending fragments the receiver already
+  has whenever a middle fragment is lost. A bitmap says exactly which
+  fragments arrived, so the sender resends only the missing ones.
+* **Unsigned, deliberately.** An ACK is a *hint* about what arrived,
+  not a statement the network trusts. A forged ACK can only make the
+  sender stop retransmitting early — exactly the same damage as a
+  malicious node silently dropping fragments, which the protocol
+  already does not defend against (section 10). The *message itself*
+  stays signed end to end: a forged ACK can never forge, alter, or
+  deliver a message, and a forged fragment can never pass the CRC
+  plus the packet signature. Authenticating ACKs needs a lightweight
+  per-link key and is future work (see ROADMAP.md).
+
+### How it flows
+
+1. **The destination ACKs what it holds.** After each fragment of a
+   unicast packet it holds a partial reassembly for, the destination
+   sends an ACK with the current bitmap — but only when the bitmap
+   changed, so a duplicate fragment does not trigger a repeat ACK.
+   When the reassembly completes, it sends a full ACK (all bits set).
+2. **A lost ACK is harmless.** The sender resends the fragments its
+   last ACK did not confirm (or all of them, when no ACK arrived at
+   all). A duplicate fragment at the destination is answered with a
+   full ACK — the destination remembers completed fragmented packets
+   for this — and the router's deduplication discards the reassembled
+   duplicate, so the message is delivered exactly once.
+3. **ACKs are flooded.** There is no routing table, so an ACK is
+   broadcast and every node forwards each *distinct* ACK once
+   (deduplicated by `packet_id` + bitmap, bounded by TTL 5). The
+   sender is the final recipient: a node never forwards an ACK for a
+   packet it originated. That is also how ACKs cross multi-hop paths
+   (A → B → C): the ACK floods back through B to A.
+4. **The sender gives up cleanly.** Up to 3 attempts (first try +
+   2 resends), with exponential backoff between rounds (0.2 s,
+   doubled each round; deployments over real LoRa hops should raise
+   it — one hop takes 0.5–2 s). After the last attempt the sender
+   returns a `DeliveryResult` saying which fragments are still
+   missing, and stores the packet in store-and-forward so a later
+   `retry_pending()` can try again. Giving up is a *result*, not a
+   silent failure.
+5. **Scope.** Only fragmented *unicast* packets are retransmitted,
+   and only when sent with `send_text_reliable` / `send_reliable`.
+   Broadcasts have no single receiver to ACK them, and short packets
+   that fit in one frame take the existing best-effort path unchanged
+   (`send_text` behaves exactly as before). Retransmission is
+   end-to-end: when the sender resends a fragment, each relay on the
+   path reassembles and re-forwards the whole packet again — the
+   relay does not resend only the missing fragment. Per-hop selective
+   retransmission is future work.
+
+### Measured delivery (10% frame loss, 500-character text, 10 seeds)
+
+| | Delivered |
+|---|---|
+| Best-effort (v0.3, no retransmission) | 6/10 |
+| Reliable (v0.4, ACK + retransmission, up to 4 attempts) | 10/10 |
+
+Without loss, a reliable send takes 1 attempt and sends exactly the
+fragment count (6 for a 500-character text). With one fragment lost,
+it takes 2 attempts and sends 7 fragments (6 + only the lost one) —
+never a full resend while a partial ACK arrived.
 
 
 ---
@@ -345,6 +447,7 @@ transports. Main API:
 
 ```python
 node.send_text(destino, "oi")                 # text (optional: encrypt_to=key)
+node.send_text_reliable(destino, "oi")        # text with ACK + retransmission over LoRa (v0.4)
 node.send_location(destino, -16.68, -49.25)   # location
 node.send_sos("socorro", -16.68, -49.25)      # SOS broadcast
 node.decrypt_text(pacote)                     # decrypts encrypted TEXT
@@ -413,14 +516,16 @@ Honest list — each item is a real limitation, not a detail:
 3. **No defense against flooding (DoS).** An attacker can generate valid
    packets en masse and congest the mesh. There is no rate limiting or
    proof of work in v0.1.
-4. **No delivery guarantee.** Without mandatory ACK, the sender does not
-   know if it arrived. Store-and-forward retries, but does not guarantee.
+4. **No delivery guarantee for small packets and broadcasts.** Without
+   mandatory ACK, the sender does not know if they arrived.
+   Fragmented unicast packets sent with `send_text_reliable` are the
+   exception (section 6.6) — and even those give up after 3 attempts.
 5. **No offline payment validation** (section 8).
 6. **LoRa carries CBOR packets, not JSON ones** (section 6.3). JSON
    packets (~515 bytes) still do not fit a 200-byte LoRa frame, and
-   long texts cross it only as fragments (section 6.5, up to ~19,000
-   characters) — with no retransmission of lost fragments yet, so a
-   long message over lossy LoRa may not arrive.
+   long texts cross it only as fragments (section 6.5, up to ~14,900
+   characters) — retransmitted when lost (section 6.6), so a long
+   message over lossy LoRa usually arrives, but not always.
 7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.2
    (Android). v0.1 proves the protocol, not the radio.
 8. **Keys without rotation or revocation.** If an official key leaks,
@@ -438,8 +543,8 @@ See also `SECURITY.md` (full threat model).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q        # 93 tests
-.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation
+.venv/bin/python -m pytest -q        # 106 tests
+.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation + reliable delivery
 .venv/bin/python -m rmp.cli demo
 ```
 
@@ -463,6 +568,7 @@ rmp/
   packet.py      packet format, signing, serialization (JSON + CBOR)
   codec.py       compact CBOR encoding (v0.2) — LoRa-sized packets
   fragment.py    fragmentation with reassembly (v0.3) — long packets over LoRa
+  ack.py         bitmap ACK and retransmission of lost fragments (v0.4)
   crypto.py      Ed25519, X25519 + ChaCha20-Poly1305
   identity.py    node keys, node_id, PEM persistence
   router.py      controlled flooding, dedup, TTL
@@ -473,13 +579,37 @@ rmp/
   broadcast.py   authenticated official channel
   cli.py         command line (keygen, demo, node)
 scripts/demo_mesh.py   mesh demonstration (3 scenarios)
-tests/                 93 pytest tests
+tests/                 106 pytest tests
 docs/SPEC.md           this document
 ```
 
 ---
 
 ## 13. Changelog
+
+### v0.4 (Dec/2026)
+
+* **ACK and retransmission of lost fragments** (`rmp/ack.py`,
+  section 6.6): the destination ACKs the fragments it holds with a
+  bitmap ACK (a tiny unsigned link-layer frame — 51 bytes even for
+  128 fragments), and the sender resends only the missing ones, up
+  to 3 attempts with exponential backoff, then gives up with a clear
+  `DeliveryResult` and stores the packet for a later retry. A lost
+  ACK is harmless (the sender resends; the destination answers
+  duplicates with a full ACK). ACKs are flooded like everything
+  else, so they cross multi-hop paths. New API:
+  `Node.send_text_reliable` / `Node.send_reliable`. Measured at 10%
+  frame loss, 500-character text, 10 seeds: best-effort 6/10,
+  reliable 10/10.
+* **Fragment format change (accepted):** fragments now carry the
+  destination `node_id` (key 7, 32 raw bytes) so the destination can
+  ACK a partial reassembly. The header grew, so the payload per
+  fragment shrank from 150 to 118 bytes: a 500-character text now
+  takes 6 fragments instead of 5, a 5,000-character text 44 instead
+  of 35, and the largest text that crosses is 14,928 characters
+  instead of 19,024. Fragments without a destination (broadcasts,
+  and fragments created by direct `fragment_bytes` calls) keep the
+  v0.3 behavior: reassembled, never ACKed.
 
 ### v0.3 (Dec/2026)
 

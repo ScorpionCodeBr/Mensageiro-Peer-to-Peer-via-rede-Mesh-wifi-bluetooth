@@ -1,5 +1,6 @@
-"""RMP v0.2 mesh demo: 3 nodes, multi-hop, SOS, store-and-forward, and
-fragmentation over LoRa.
+"""RMP v0.4 mesh demo: 3 nodes, multi-hop, SOS, store-and-forward,
+fragmentation over LoRa, and reliable delivery with ACK and
+retransmission.
 
 Scenario (positions in meters, simulated Wi-Fi Direct with 100 m range):
 
@@ -19,6 +20,10 @@ What the demo shows, in order:
   4. A 500-character text from A to C over simulated LoRa (200-byte
      frames): the packet is split into fragments, hops through B, and
      is reassembled at C — long texts now cross LoRa (SPEC 6.5).
+  5. The same 500-character text over *lossy* simulated LoRa (10% of
+     frames lost) with ACK and retransmission: the receiver ACKs the
+     fragments it holds, the sender resends only the missing ones,
+     and the message arrives complete (SPEC 6.6).
 
 Usage:
     python scripts/demo_mesh.py        (or: python -m rmp.cli demo)
@@ -86,7 +91,7 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
 
     ok = True
     print("=" * 64)
-    print("ResilientMesh Protocol (RMP) v0.2 — mesh demo")
+    print("ResilientMesh Protocol (RMP) v0.4 — mesh demo")
     print("=" * 64)
     print("Topology: A (0 m) --- B (60 m) --- C (120 m) | Wi-Fi range: 100 m")
     print("A does NOT reach C directly. The message must go through B.\n")
@@ -173,6 +178,40 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
     ok &= frag_ok
     print()
 
+    # -- 5. Reliable delivery over lossy LoRa (ACK + retransmission) -----
+    print("[5] Same 500-character text over LOSSY LoRa (10% of frames lost), with ACK + retransmission")
+    lora_lossy = TransportProfile(
+        name="lora", range_meters=100.0,
+        latency_min_s=0.0, latency_max_s=0.0,
+        loss_rate=0.10, max_payload_bytes=200,
+    )
+    lossy_medium = SimulatedMedium(seed=seed, real_time=real_time)
+    ra = Node(Identity.generate("A"), medium=lossy_medium, profiles=[lora_lossy])
+    rb = Node(Identity.generate("B"), medium=lossy_medium, profiles=[lora_lossy])
+    rc = Node(Identity.generate("C"), medium=lossy_medium, profiles=[lora_lossy])
+    lossy_medium.set_position(ra.node_id, 0, 0)
+    lossy_medium.set_position(rb.node_id, 60, 0)
+    lossy_medium.set_position(rc.node_id, 120, 0)
+    # Best-effort first, for contrast: one transmission, no ACK, no resend.
+    pkt5_plain = ra.send_text(rc.node_id, long_text)
+    plain_ok = any(p.packet_id == pkt5_plain.packet_id for p in rc.inbox)
+    print(f"    Best-effort (no ACK): did C receive it? {'YES' if plain_ok else 'NO — a fragment was lost'}")
+    pkt5, result5 = ra.send_text_reliable(
+        rc.node_id, long_text, max_attempts=4, ack_wait_s=0.05
+    )
+    received5 = any(p.packet_id == pkt5.packet_id for p in rc.inbox)
+    text5 = (
+        next(p.payload.get("text", "") for p in rc.inbox if p.packet_id == pkt5.packet_id)
+        if received5
+        else ""
+    )
+    reliable_ok = result5.delivered and received5 and text5 == long_text
+    print(f"    Reliable (ACK + resend of missing fragments only): "
+          f"attempts={result5.attempts}, fragments sent={result5.fragments_sent}")
+    print(f"    Did C receive the full 500-character text? {'YES' if reliable_ok else 'NO'}")
+    ok &= reliable_ok
+    print()
+
     print("=" * 64)
     print(f"RESULT: {'ALL SCENARIOS PASSED' if ok else 'FAILURE — see above'}")
     print("=" * 64)
@@ -185,6 +224,10 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
         "received_after_return": received_after,
         "lora_fragments": n_frags,
         "lora_long_text_ok": frag_ok,
+        "lora_lossy_best_effort_ok": plain_ok,
+        "lora_reliable_ok": reliable_ok,
+        "lora_reliable_attempts": result5.attempts,
+        "lora_reliable_fragments_sent": result5.fragments_sent,
     }
 
 
