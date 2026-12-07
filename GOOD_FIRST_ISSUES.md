@@ -18,11 +18,11 @@ file, CLI flag, packet type, or protocol field/category names change.
 **Why:** users and bug reporters need a one-command way to say which
 version they run. There is currently no version flag at all.
 
-**Files:** `rmp/cli.py` (the `main()` argument parser; version is `0.2.0`
+**Files:** `rmp/cli.py` (the `main()` argument parser; version is `0.3.0`
 in `pyproject.toml`), new `tests/test_cli.py` (no CLI tests exist yet).
 
 **Acceptance criteria:**
-- `python -m rmp.cli --version` prints `rmp 0.2.0` (or equivalent) and exits 0.
+- `python -m rmp.cli --version` prints `rmp 0.3.0` (or equivalent) and exits 0.
 - `python -m rmp.cli --help` still lists the `keygen`, `demo`, and `node` subcommands.
 - A test in `tests/test_cli.py` asserts the version output.
 
@@ -74,10 +74,14 @@ signed packet from ~515 bytes (JSON) to ~175 bytes, so short messages
 now fit a 200-byte LoRa frame. The measured size table is in
 [`docs/SPEC.md`](docs/SPEC.md) (section 2.2), and the size tests are in
 `tests/test_codec.py` (`test_cbor_texto_curto_cabe_no_lora`,
-`test_cbor_sos_cabe_no_lora`). The remaining gap is fragmentation with
-reassembly for long texts (a 500-character text is 676 bytes even as
-CBOR) — see [`ROADMAP.md`](ROADMAP.md); that is a bigger task, discuss
-it in an issue first.
+`test_cbor_sos_cabe_no_lora`).
+
+**Also done since:** fragmentation with reassembly (`rmp/fragment.py`,
+SPEC section 6.5) — a 500-character text (676 bytes as CBOR) now
+crosses LoRa in 5 fragments, and the largest text that crosses is
+19,024 characters. The remaining gap is retransmission of lost
+fragments (no ACK yet) — see [`ROADMAP.md`](ROADMAP.md); that is a
+bigger task, discuss it in an issue first.
 
 ## 5. Add a `--seed` flag to the demo command
 

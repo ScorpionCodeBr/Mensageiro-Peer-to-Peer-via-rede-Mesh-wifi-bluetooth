@@ -3,12 +3,14 @@
 <!-- Tagline atraente e de alto impacto -->
 **Um protocolo aberto e descentralizado de rede mesh híbrida (Wi-Fi/Bluetooth/LoRa) para mensageria de emergência, resiliência em desastres naturais e contingência financeira offline.**
 
-> **Status — v0.2 (em andamento, dez/2026).** O núcleo do protocolo
+> **Status — v0.3 (dez/2026).** O núcleo do protocolo
 > existe e funciona: pacotes assinados, roteamento multi-hop,
 > store-and-forward, cifra de ponta a ponta, canal oficial autenticado e
 > intenção de pagamento assinada — mais a codificação compacta CBOR:
 > uma mensagem curta tem agora ~175 bytes em vez de ~515, então cabe
-> num frame LoRa de 200 bytes (ver abaixo). Os transportes de rádio (BLE
+> num frame LoRa de 200 bytes, e mensagens longas o atravessam como
+> fragmentos (um texto de 500 caracteres viaja em 5 fragmentos; ver
+> abaixo). Os transportes de rádio (BLE
 > e LoRa) são **simulados** nesta versão; o único transporte real é TCP
 > sobre localhost. Leia as [limitações honestas](#-limitações-honestas)
 > antes de usar — um protocolo de emergência que exagera é perigoso.
@@ -29,8 +31,8 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 79 testes — todos passam
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS e store-and-forward
+.venv/bin/python -m pytest -q           # 93 testes — todos passam
+.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward e fragmentação LoRa
 ```
 
 A demo mostra 3 nós em linha (A — B — C), em que **A não alcança C
@@ -50,12 +52,13 @@ Dois nós **reais** conversando por TCP (dois terminais):
 
 ---
 
-## 🏛️ Arquitetura (v0.2)
+## 🏛️ Arquitetura (v0.3)
 
 ```
 rmp/
   packet.py      formato do pacote, assinatura, serialização (JSON + CBOR)
   codec.py       codificação compacta CBOR — o pacote com ~175 bytes, cabe no LoRa
+  fragment.py    fragmentação com remontagem — pacotes longos pelo LoRa
   crypto.py      Ed25519 (assinatura) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    chaves do nó; node_id = SHA-256 da chave pública
   router.py      inundação controlada (dedup por id + TTL + store-and-forward)
@@ -117,15 +120,19 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 > Na v0.2, Wi-Fi Direct, BLE e LoRa existem como **perfis simulados**
 > (alcance, latência e perda configuráveis) para testar o protocolo.
 > Mensagens curtas agora viajam pelo LoRa simulado como CBOR (~175 bytes
-> em vez de ~515 como JSON). BLE e Wi-Fi Direct reais (Android) são o
-> restante da v0.2 — ver [`ROADMAP.md`](ROADMAP.md).
+> em vez de ~515 como JSON), e as longas viajam como fragmentos: um texto
+> de 500 caracteres atravessa o LoRa em 5 fragmentos de no máximo 200
+> bytes, remontados pelo receptor antes do roteamento (maior texto que
+> atravessa: ~19.000 caracteres). Fragmentos perdidos ainda não são
+> reenviados. BLE e Wi-Fi Direct reais (Android) são o restante da
+> v0.2 — ver [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## ⚠️ Limitações honestas
 
 1. **BLE/Wi-Fi Direct/LoRa reais não existem nesta versão** — só simulados (e TCP real em localhost).
-2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa; textos longos (um texto de 500 caracteres tem 676 bytes mesmo como CBOR) ainda não cabem — falta fragmentação.
+2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa, e textos longos viajam como fragmentos (um texto de 500 caracteres atravessa em 5 fragmentos; o maior texto que atravessa tem ~19.000 caracteres). Um fragmento perdido ainda não é reenviado, então uma mensagem longa pelo LoRa com perda pode não chegar.
 3. **Sem anonimato contra observador global** — origem, destino e horário viajam legíveis.
 4. **Sem proteção contra nó malicioso que descarta pacotes**, nem contra inundação (DoS) da malha.
 5. **Sem garantia de entrega** — não há ACK obrigatório; o remetente não sabe se a mensagem chegou.

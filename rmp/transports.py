@@ -21,7 +21,9 @@ technology explicit, so protocol tests are honest.
 
 Since v0.2, packets sent over simulated LoRa are encoded as CBOR
 (see `rmp/codec.py`) — the JSON packet does not fit a 200-byte LoRa
-frame, the CBOR one does. The other transports keep JSON.
+frame, the CBOR one does. A CBOR packet that still does not fit is
+split into fragments (see `rmp/fragment.py`) and reassembled by the
+receiver. The other transports keep JSON.
 """
 
 from __future__ import annotations

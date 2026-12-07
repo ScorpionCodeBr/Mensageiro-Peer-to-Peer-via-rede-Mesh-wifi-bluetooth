@@ -21,6 +21,7 @@ from typing import Callable
 
 from rmp import crypto
 from rmp.broadcast import OfficialChannel  # noqa: F401  (re-exported for convenience)
+from rmp.fragment import FragmentReassembler, fragment_bytes, is_fragment, needs_fragmentation
 from rmp.identity import Identity
 from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
 from rmp.router import Router
@@ -54,6 +55,9 @@ class Node:
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.neighbors: set[str] = set()  # nodes we have heard something from
         self.trusted_official_keys: set[bytes] = set()  # accepted official keys
+        # Fragments of large packets arriving over LoRa are reassembled
+        # here, before the router sees anything (see fragment.py).
+        self._reassembler = FragmentReassembler()
         # RLock (not a plain Lock): transmission is synchronous and a packet
         # can come back to this same node during its own send (A→B→A); with
         # a plain Lock that would deadlock forever; with an RLock, the same
@@ -180,11 +184,20 @@ class Node:
         """Receive raw bytes from a transport and hand them to the router.
 
         Returns the router's decision ("delivered", "relayed", "stored",
-        "duplicate", "invalid", "dropped"). Malformed packets or ones
-        with an invalid signature are discarded silently — no reply to
-        the sender, so as not to give information to attackers.
+        "duplicate", "invalid", "dropped") or "fragment" when a fragment
+        arrived but the packet is not complete yet. Malformed packets or
+        ones with an invalid signature are discarded silently — no reply
+        to the sender, so as not to give information to attackers.
         """
         with self._lock:
+            # Fragments first: reassemble the whole packet before the
+            # router sees anything. The signature is verified on the
+            # reassembled packet, never on a single fragment.
+            if is_fragment(raw):
+                completed = self._reassembler.add(raw)
+                if completed is None:
+                    return "fragment"
+                raw = completed
             try:
                 packet = Packet.from_bytes(raw)
             except ValueError:
@@ -218,11 +231,24 @@ class Node:
             for profile in self.profiles:
                 # LoRa frames are only 200 bytes: packets sent over LoRa
                 # use the compact CBOR encoding (v0.2, see rmp/codec.py);
-                # the other transports keep JSON.
+                # the other transports keep JSON. A CBOR packet that
+                # still does not fit is split into fragments (see
+                # rmp/fragment.py) — each fragment fits the frame, and
+                # the receiver reassembles before routing.
                 profile_raw = packet.to_cbor() if profile.name == LORA.name else raw
-                reached |= self.medium.transmit(
-                    self.node_id, profile, profile_raw, packet.packet_id
-                )
+                if profile.name == LORA.name and needs_fragmentation(
+                    profile_raw, profile.max_payload_bytes
+                ):
+                    for frag in fragment_bytes(
+                        profile_raw, packet.packet_id, profile.max_payload_bytes
+                    ):
+                        reached |= self.medium.transmit(
+                            self.node_id, profile, frag, packet.packet_id
+                        )
+                else:
+                    reached |= self.medium.transmit(
+                        self.node_id, profile, profile_raw, packet.packet_id
+                    )
         if self._tcp is not None:
             # TCP: an address cannot be mapped to a node_id with certainty
             # (an incoming connection uses an ephemeral port), so we use

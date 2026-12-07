@@ -1,7 +1,7 @@
-# ResilientMesh Protocol (RMP) Specification — v0.2 (in progress)
+# ResilientMesh Protocol (RMP) Specification — v0.3
 
 > **Status:** working proof of concept. This specification describes what
-> v0.2 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> v0.3 **actually does** — and marks with ⚠️ what it **does not** do yet.
 > Nothing here is a promise: every claim has a test in `tests/` or a
 > demonstration in `scripts/demo_mesh.py`. v0.1 behavior is preserved
 > except where the changelog (section 13) says otherwise.
@@ -72,7 +72,7 @@ Ed25519 signature included):
 | SOS `"help"` (broadcast) | 434 B | 146 B | ✅ yes |
 | LOCATION (unicast, no note) | 539 B | 196 B | ✅ yes |
 | BROADCAST (official) | 480 B | 158 B | ✅ yes |
-| TEXT, 500 characters | 1,014 B | 676 B | ❌ no — long texts still do not fit LoRa |
+| TEXT, 500 characters | 1,014 B | 676 B | ✅ yes — 5 fragments of at most 200 B each (section 6.5) |
 
 How the size is achieved (a CBOR map with integer keys 1–9):
 
@@ -268,11 +268,11 @@ keep JSON on the other transports; `Packet.from_bytes` accepts both.
 The tests `test_lora_cbor_cabe_na_v02` and `test_lora_cbor_sos_chega`
 prove the delivery.
 
-**What is still not fixed:** long content still does not fit — a
-500-character text is 676 bytes even as CBOR. Fitting those needs
-fragmentation with reassembly, which is still future work (see
-ROADMAP.md). Nothing here uses a real LoRa radio yet — the transport
-is simulated.
+**What is still not fixed:** a single *frame* is still 200 bytes —
+fragmentation works around that, it does not change it. And a lost
+fragment is not retransmitted yet (section 6.5), so a long message
+over lossy LoRa may not arrive. Nothing here uses a real LoRa radio
+yet — the transport is simulated.
 
 ### 6.4 Note on TCP and store-and-forward
 
@@ -284,6 +284,57 @@ destination via TCP before. It is an honest heuristic, documented in the
 code (`rmp/node.py`).
 
 Implementation: `rmp/transports.py`.
+
+### 6.5 Fragmentation and reassembly — long packets over LoRa
+
+A CBOR packet larger than a LoRa frame is split into **fragments**
+(`rmp/fragment.py`). Each fragment is a CBOR map of its own that fits
+the frame, and the receiver rebuilds the original packet before the
+router sees it.
+
+| Key | Content |
+|---|---|
+| `1` | `"RMP-FRAG"` (marker — a packet has the int `2` here, so a fragment can never be mistaken for a packet) |
+| `2` | `packet_id` of the original packet, 16 raw bytes |
+| `3` | fragment index (0-based) |
+| `4` | total number of fragments |
+| `5` | the chunk of the original encoded packet, raw bytes (at most 150) |
+| `6` | CRC32 of the chunk |
+
+Rules:
+
+* **Split on send, join on receive.** `Node._transmit` fragments a
+  CBOR packet that does not fit the LoRa frame; `Node.receive`
+  reassembles before calling the router. Small packets and JSON on
+  other transports take the existing path, unfragmented.
+* **Order does not matter, duplicates are harmless.** Fragments are
+  stored by index; a duplicate is ignored.
+* **Corruption is caught twice.** A fragment whose CRC32 does not
+  match its chunk is discarded. And the Ed25519 signature is verified
+  on the *reassembled whole packet* — never on a fragment — so even a
+  corruption the CRC missed cannot forge a message: the signature
+  would fail and the router would discard the packet.
+* **TTL counts hops, not fragments.** A relay reassembles, then
+  routes the packet once, decreasing the TTL by 1 — not once per
+  fragment.
+* **Incomplete reassemblies expire.** After 60 seconds without
+  completion, the partial reassembly is discarded and its memory freed.
+* **DoS limits.** At most 16 simultaneous incomplete reassemblies,
+  at most 1,000,000 bytes held in total, at most 128 fragments per
+  packet (128 × 150 bytes = 19,200 bytes of encoded packet — about
+  **19,000 characters of text**, measured: a 19,024-character text
+  crosses simulated LoRa; a 5,000-character text is 5,176 bytes as
+  CBOR, 35 fragments). When the reassembler is full, fragments of a
+  new packet are ignored — existing reassemblies are never dropped to
+  make room for a stranger.
+* **No retransmission yet.** If a fragment is lost or corrupt, the
+  reassembly waits for a good copy that never comes, then expires.
+  The sender does not know (no ACK yet — see ROADMAP.md). So a long
+  message over *lossy* LoRa (the real profile loses ~10% of frames)
+  often does not arrive: with 5 fragments, the chance of losing at
+  least one is ~40%. Fragmentation makes long messages *possible* on
+  LoRa, not guaranteed — retransmission is the next step.
+
 
 ---
 
@@ -367,7 +418,9 @@ Honest list — each item is a real limitation, not a detail:
 5. **No offline payment validation** (section 8).
 6. **LoRa carries CBOR packets, not JSON ones** (section 6.3). JSON
    packets (~515 bytes) still do not fit a 200-byte LoRa frame, and
-   long texts do not fit even as CBOR — fragmentation is still missing.
+   long texts cross it only as fragments (section 6.5, up to ~19,000
+   characters) — with no retransmission of lost fragments yet, so a
+   long message over lossy LoRa may not arrive.
 7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.2
    (Android). v0.1 proves the protocol, not the radio.
 8. **Keys without rotation or revocation.** If an official key leaks,
@@ -385,8 +438,8 @@ See also `SECURITY.md` (full threat model).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q        # 79 tests
-.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward
+.venv/bin/python -m pytest -q        # 93 tests
+.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation
 .venv/bin/python -m rmp.cli demo
 ```
 
@@ -409,6 +462,7 @@ Two real nodes over TCP (two terminals):
 rmp/
   packet.py      packet format, signing, serialization (JSON + CBOR)
   codec.py       compact CBOR encoding (v0.2) — LoRa-sized packets
+  fragment.py    fragmentation with reassembly (v0.3) — long packets over LoRa
   crypto.py      Ed25519, X25519 + ChaCha20-Poly1305
   identity.py    node keys, node_id, PEM persistence
   router.py      controlled flooding, dedup, TTL
@@ -419,7 +473,7 @@ rmp/
   broadcast.py   authenticated official channel
   cli.py         command line (keygen, demo, node)
 scripts/demo_mesh.py   mesh demonstration (3 scenarios)
-tests/                 79 pytest tests
+tests/                 93 pytest tests
 docs/SPEC.md           this document
 ```
 
@@ -427,7 +481,23 @@ docs/SPEC.md           this document
 
 ## 13. Changelog
 
-### v0.2 (in progress, Dec/2026)
+### v0.3 (Dec/2026)
+
+* **Fragmentation with reassembly** (`rmp/fragment.py`, section
+  6.5): a CBOR packet larger than a 200-byte LoRa frame is split into
+  fragments of at most 200 bytes (150 bytes of payload + header with
+  packet_id, index, total and CRC32) and reassembled by the receiver
+  before routing. Out-of-order fragments reassemble, duplicates are
+  ignored, corrupt fragments are discarded by CRC, incomplete
+  reassemblies expire after 60 s, and simultaneous reassemblies and
+  total bytes are capped (DoS protection). The signature is verified
+  on the reassembled whole packet, never on fragments. Measured: a
+  500-character text (676 bytes as CBOR) crosses simulated LoRa in 5
+  fragments; the largest text that crosses is 19,024 characters
+  (128 fragments). No retransmission of lost fragments yet — a long
+  message over lossy LoRa may not arrive.
+
+### v0.2 (Dec/2026)
 
 * **CBOR encoding** (`rmp/codec.py`, section 2.2): the same packet in
   ~175 bytes instead of ~515, so short messages fit a 200-byte LoRa

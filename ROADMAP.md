@@ -27,8 +27,18 @@ limiting against DoS; no PKI/automatic key exchange.
 * **Compact binary encoding** (CBOR) ✅ **done** — the packet is now
   ~175 bytes instead of ~515, so short messages fit LoRa (200 bytes);
   nodes send CBOR over LoRa and JSON elsewhere; the same signature
-  verifies in both encodings. Still missing: fragmentation with
-  reassembly, for long texts.
+  verifies in both encodings.
+* **Fragmentation with reassembly** ✅ **done** — a CBOR packet larger
+  than a LoRa frame is split into fragments of at most 200 bytes
+  (150 bytes of payload + header with packet_id, index, total and
+  CRC32) and reassembled before routing. Out-of-order fragments
+  reassemble, duplicates are ignored, corrupt fragments are discarded
+  by CRC, incomplete reassemblies expire after 60 s, and simultaneous
+  reassemblies and total bytes are capped (DoS protection). The
+  signature is verified on the reassembled whole packet. Measured: a
+  500-character text (676 bytes as CBOR) crosses simulated LoRa in 5
+  fragments; the largest text that crosses is 19,024 characters. Still
+  missing: retransmission of lost fragments (no ACK yet).
 * **Signed presence beacons** (periodic "I'm here" announcement +
   X25519 public key) — the basis for automatic E2EE key exchange
   and neighbor discovery.

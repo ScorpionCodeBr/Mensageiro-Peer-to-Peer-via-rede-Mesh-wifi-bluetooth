@@ -6,12 +6,14 @@
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 
-> **Status — v0.2 (in progress, Dec/2026).** The protocol core
+> **Status — v0.3 (Dec/2026).** The protocol core
 > exists and works: signed packets, multi-hop routing,
 > store-and-forward, end-to-end encryption, authenticated official
 > channel, and signed payment intent — plus the compact CBOR encoding:
 > a short message is now ~175 bytes instead of ~515, so it fits a
-> 200-byte LoRa frame (see below). The radio transports (BLE and LoRa)
+> 200-byte LoRa frame, and long messages cross it as fragments (a
+> 500-character text travels in 5 fragments; see below). The radio
+> transports (BLE and LoRa)
 > are **simulated** in this version; the only real transport is TCP over
 > localhost. Read the [honest limitations](#-honest-limitations) before
 > using it — an emergency protocol that exaggerates is dangerous.
@@ -43,7 +45,7 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 79 tests — all passing
+.venv/bin/python -m pytest -q           # 93 tests — all passing
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS and store-and-forward
 ```
 
@@ -93,12 +95,13 @@ Two **real** nodes talking over TCP (two terminals):
 
 ---
 
-## 🏛️ Architecture (v0.2)
+## 🏛️ Architecture (v0.3)
 
 ```
 rmp/
   packet.py      packet format, signing, serialization (JSON + CBOR)
   codec.py       compact CBOR encoding — the packet in ~175 bytes, fits LoRa
+  fragment.py    fragmentation with reassembly — long packets over LoRa
   crypto.py      Ed25519 (signing) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    node keys; node_id = SHA-256 of the public key
   router.py      controlled flooding (dedup by id + TTL + store-and-forward)
@@ -160,15 +163,19 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 > In v0.2, Wi-Fi Direct, BLE, and LoRa exist as **simulated profiles**
 > (configurable range, latency, and loss) to test the protocol.
 > Short messages now travel over simulated LoRa as CBOR (~175 bytes
-> instead of ~515 as JSON). Real BLE and Wi-Fi Direct (Android) are the
-> remaining v0.2 work — see [`ROADMAP.md`](ROADMAP.md).
+> instead of ~515 as JSON), and long ones travel as fragments: a
+> 500-character text crosses LoRa in 5 fragments of at most 200 bytes,
+> reassembled by the receiver before routing (largest text that
+> crosses: ~19,000 characters). Lost fragments are not retransmitted
+> yet. Real BLE and Wi-Fi Direct (Android) are the remaining v0.2
+> work — see [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## ⚠️ Honest Limitations
 
 1. **Real BLE/Wi-Fi Direct/LoRa do not exist in this version** — only simulated (and real TCP on localhost).
-2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa; long texts (a 500-character text is 676 bytes even as CBOR) still do not fit — fragmentation is missing.
+2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa, and long texts travel as fragments (a 500-character text crosses in 5 fragments; the largest text that crosses is ~19,000 characters). A lost fragment is not retransmitted yet, so a long message over lossy LoRa may not arrive.
 3. **No anonymity against a global observer** — origin, destination, and time travel in the clear.
 4. **No protection against a malicious node that drops packets**, nor against flooding (DoS) of the mesh.
 5. **No delivery guarantee** — there is no mandatory ACK; the sender does not know if the message arrived.

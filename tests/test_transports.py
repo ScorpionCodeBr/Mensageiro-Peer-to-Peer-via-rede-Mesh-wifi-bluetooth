@@ -32,15 +32,36 @@ def test_perda_total_nada_chega():
 
 
 def test_lora_rejeita_pacote_grande():
-    """LoRa only accepts small packets: long text doesn't get through."""
+    """LoRa frames are still 200 bytes — but a long text now arrives
+    as fragments instead of being rejected (SPEC 6.5).
+
+    The frame limit itself did not move: a single oversized frame sent
+    raw is still rejected by the medium (see the second half).
+    """
+    # Lossless LoRa, so the fragmented delivery is deterministic
+    # (with the real 10% loss, a 5-fragment message often loses a
+    # fragment — and there is no retransmission yet).
+    lossless_lora = TransportProfile(
+        name="lora", range_meters=3000.0,
+        latency_min_s=0.0, latency_max_s=0.0,
+        loss_rate=0.0, max_payload_bytes=200,
+    )
     medium = SimulatedMedium(seed=1)
-    a = make_node("A", medium=medium, profiles=[LORA])
-    b = make_node("B", medium=medium, profiles=[LORA])
+    a = make_node("A", medium=medium, profiles=[lossless_lora])
+    b = make_node("B", medium=medium, profiles=[lossless_lora])
     medium.set_position(a.node_id, 0, 0)
     medium.set_position(b.node_id, 1000, 0)  # within LoRa range
     texto_longo = "x" * 500
     pkt = a.send_text(b.node_id, texto_longo)
-    assert not any(p.packet_id == pkt.packet_id for p in b.inbox)
+    received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
+    assert len(received) == 1
+    assert received[0].payload["text"] == texto_longo
+
+    # A single oversized frame, sent raw, is still rejected.
+    big = pkt.to_cbor()
+    assert len(big) > 200
+    reached = medium.transmit(a.node_id, LORA, big, pkt.packet_id)
+    assert b.node_id not in reached
     assert any(
         rec.packet_id == pkt.packet_id and "too large" in rec.reason
         for rec in medium.deliveries

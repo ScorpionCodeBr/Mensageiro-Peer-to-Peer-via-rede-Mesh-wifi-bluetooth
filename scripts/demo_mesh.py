@@ -1,4 +1,5 @@
-"""RMP v0.1 mesh demo: 3 nodes, multi-hop, SOS and store-and-forward.
+"""RMP v0.2 mesh demo: 3 nodes, multi-hop, SOS, store-and-forward, and
+fragmentation over LoRa.
 
 Scenario (positions in meters, simulated Wi-Fi Direct with 100 m range):
 
@@ -15,6 +16,9 @@ What the demo shows, in order:
   2. SOS as broadcast — B and C receive it.
   3. C goes offline, A sends text to C, B stores it (store-and-forward);
      C comes back, B resends, C receives it.
+  4. A 500-character text from A to C over simulated LoRa (200-byte
+     frames): the packet is split into fragments, hops through B, and
+     is reassembled at C — long texts now cross LoRa (SPEC 6.5).
 
 Usage:
     python scripts/demo_mesh.py        (or: python -m rmp.cli demo)
@@ -82,7 +86,7 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
 
     ok = True
     print("=" * 64)
-    print("ResilientMesh Protocol (RMP) v0.1 — mesh demo")
+    print("ResilientMesh Protocol (RMP) v0.2 — mesh demo")
     print("=" * 64)
     print("Topology: A (0 m) --- B (60 m) --- C (120 m) | Wi-Fi range: 100 m")
     print("A does NOT reach C directly. The message must go through B.\n")
@@ -136,6 +140,39 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
     ok &= received_after
     print()
 
+    # -- 4. Fragmentation over LoRa ---------------------------------------
+    print("[4] A sends a 500-character text to C over simulated LoRa (fragmented)")
+    lora = TransportProfile(
+        name="lora", range_meters=100.0,
+        latency_min_s=0.0, latency_max_s=0.0,
+        loss_rate=0.0, max_payload_bytes=200,
+    )
+    lora_medium = SimulatedMedium(seed=seed, real_time=real_time)
+    la = Node(Identity.generate("A"), medium=lora_medium, profiles=[lora])
+    lb = Node(Identity.generate("B"), medium=lora_medium, profiles=[lora])
+    lc = Node(Identity.generate("C"), medium=lora_medium, profiles=[lora])
+    lora_medium.set_position(la.node_id, 0, 0)
+    lora_medium.set_position(lb.node_id, 60, 0)
+    lora_medium.set_position(lc.node_id, 120, 0)
+    long_text = (
+        "We are stranded at the central square, need water and shelter. "
+        * 8
+    )[:500]
+    pkt4 = la.send_text(lc.node_id, long_text)
+    from rmp.fragment import fragment_bytes as _fragment_bytes
+    n_frags = len(_fragment_bytes(pkt4.to_cbor(), pkt4.packet_id))
+    received4 = any(p.packet_id == pkt4.packet_id for p in lc.inbox)
+    text4 = (
+        next(p.payload.get("text", "") for p in lc.inbox if p.packet_id == pkt4.packet_id)
+        if received4
+        else ""
+    )
+    frag_ok = received4 and text4 == long_text
+    print(f"    CBOR packet: {len(pkt4.to_cbor())} bytes -> {n_frags} fragments of at most 200 bytes")
+    print(f"    Did C receive the full 500-character text? {'YES' if frag_ok else 'NO'}")
+    ok &= frag_ok
+    print()
+
     print("=" * 64)
     print(f"RESULT: {'ALL SCENARIOS PASSED' if ok else 'FAILURE — see above'}")
     print("=" * 64)
@@ -146,6 +183,8 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
         "sos_c": sos_c,
         "stored_while_offline": stored,
         "received_after_return": received_after,
+        "lora_fragments": n_frags,
+        "lora_long_text_ok": frag_ok,
     }
 
 
