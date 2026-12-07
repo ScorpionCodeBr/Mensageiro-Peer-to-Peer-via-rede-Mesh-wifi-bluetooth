@@ -18,6 +18,10 @@ Real radio transports (real BLE and Wi-Fi Direct, on an Android phone)
 are v0.2 work (see ROADMAP.md). Nothing here pretends they already
 exist: the simulated medium makes the range, latency and loss of each
 technology explicit, so protocol tests are honest.
+
+Since v0.2, packets sent over simulated LoRa are encoded as CBOR
+(see `rmp/codec.py`) — the JSON packet does not fit a 200-byte LoRa
+frame, the CBOR one does. The other transports keep JSON.
 """
 
 from __future__ import annotations

@@ -21,6 +21,14 @@ A packet is a JSON object with the following fields:
 
 Serialization: canonical JSON (sorted keys, no spaces) so the signature
 is verifiable by any implementation, in any language.
+
+Since v0.2 there is a second encoding: CBOR (see ``rmp/codec.py``).
+The CBOR packet is version 2 and is ~half the size, so it fits a
+200-byte LoRa frame. The logical packet is the same in both encodings,
+and the signature verifies in both: it covers the semantic content
+only (see ``fields_for_signing``), not the wire bytes and not the
+version. ``from_bytes`` tells the encodings apart by the first byte
+(``{`` = JSON, anything else = CBOR).
 """
 
 from __future__ import annotations
@@ -96,9 +104,16 @@ class Packet:
         `packet_id` only once (deduplication, see router.py), so flooding
         stays limited. The receiver must reject packets with a TTL above
         the allowed maximum (DEFAULT_TTL).
+
+        The protocol version is ALSO left out, since v0.2: the signature
+        covers the semantic content only, so the same signature verifies
+        whether the packet travels as JSON (v1) or as CBOR (v2). That is
+        what lets a relay transcode a packet between encodings without
+        the sender's private key — e.g. forwarding a Wi-Fi-originated
+        packet over LoRa. The version only selects the decoder; changing
+        it cannot change what the receiver understands.
         """
         return {
-            "version": PROTOCOL_VERSION,
             "type": self.type.value,
             "packet_id": self.packet_id,
             "origin": self.origin,
@@ -135,16 +150,36 @@ class Packet:
         """Dictionary ready for JSON (bytes become base64).
 
         The TTL travels along (outside the signature), since each hop
-        needs to know how many hops remain.
+        needs to know how many hops remain. The version travels along
+        too (it is not part of the signed fields since v0.2 — see
+        `fields_for_signing`).
         """
         data = self.fields_for_signing()
+        data["version"] = PROTOCOL_VERSION
         data["ttl"] = self.ttl
         data["signature"] = _b64encode(self.signature) if self.signature else None
         return data
 
     def to_bytes(self) -> bytes:
-        """Packet serialized for transmission (UTF-8 JSON)."""
+        """Packet serialized for transmission (UTF-8 JSON, version 1)."""
         return json.dumps(self.to_dict(), sort_keys=True).encode("utf-8")
+
+    def to_cbor(self) -> bytes:
+        """Packet serialized as CBOR (version 2, see `rmp/codec.py`).
+
+        Same logical packet, same signature — about half the size of
+        the JSON form, so it fits a 200-byte LoRa frame.
+        """
+        from rmp.codec import encode_packet
+
+        return encode_packet(self)
+
+    @classmethod
+    def from_cbor(cls, raw: bytes) -> "Packet":
+        """Rebuild a packet from its CBOR encoding (version 2)."""
+        from rmp.codec import decode_packet
+
+        return decode_packet(raw)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Packet":
@@ -172,7 +207,15 @@ class Packet:
 
     @classmethod
     def from_bytes(cls, raw: bytes) -> "Packet":
-        """Rebuild a packet from the bytes received from the transport."""
+        """Rebuild a packet from the bytes received from the transport.
+
+        Auto-detects the encoding by the first byte: ``{`` is JSON
+        (version 1), anything else is CBOR (version 2, see `rmp/codec.py`).
+        """
+        from rmp.codec import is_cbor
+
+        if is_cbor(raw):
+            return cls.from_cbor(raw)
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

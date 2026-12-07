@@ -6,10 +6,12 @@
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 
-> **Status — v0.1 (Dec/2026): working proof of concept.** The protocol
-> core exists and works: signed packets, multi-hop routing,
+> **Status — v0.2 (in progress, Dec/2026).** The protocol core
+> exists and works: signed packets, multi-hop routing,
 > store-and-forward, end-to-end encryption, authenticated official
-> channel, and signed payment intent. The radio transports (BLE and LoRa)
+> channel, and signed payment intent — plus the compact CBOR encoding:
+> a short message is now ~175 bytes instead of ~515, so it fits a
+> 200-byte LoRa frame (see below). The radio transports (BLE and LoRa)
 > are **simulated** in this version; the only real transport is TCP over
 > localhost. Read the [honest limitations](#-honest-limitations) before
 > using it — an emergency protocol that exaggerates is dangerous.
@@ -37,11 +39,11 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ---
 
-## 🚀 How to run v0.1 (3 commands)
+## 🚀 How to run (3 commands)
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 61 tests — all passing
+.venv/bin/python -m pytest -q           # 79 tests — all passing
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS and store-and-forward
 ```
 
@@ -91,11 +93,12 @@ Two **real** nodes talking over TCP (two terminals):
 
 ---
 
-## 🏛️ Architecture (v0.1)
+## 🏛️ Architecture (v0.2)
 
 ```
 rmp/
-  packet.py      packet format, signing, serialization
+  packet.py      packet format, signing, serialization (JSON + CBOR)
+  codec.py       compact CBOR encoding — the packet in ~175 bytes, fits LoRa
   crypto.py      Ed25519 (signing) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    node keys; node_id = SHA-256 of the public key
   router.py      controlled flooding (dedup by id + TTL + store-and-forward)
@@ -109,7 +112,7 @@ rmp/
 
 **Full specification:** [`docs/SPEC.md`](docs/SPEC.md) — packet
 format, message types, routing, cryptography, transports,
-payments, and what v0.1 **does not** do.
+payments, and what the current version **does not** do yet.
 
 **How it works, in 30 seconds:** each node has an identity (a public
 key); every message is signed and travels in packets with a TTL; whoever
@@ -130,7 +133,7 @@ and delivered when it comes back.
 * **Banking Contingency:** In network isolation situations, local economic activity stalls. RMP provides a cryptographic layer to allow queueing and peer-to-peer validation of critical financial transactions (such as payment flows and essential transfers).
 * **Asynchronous Synchronization:** Transactions are digitally signed offline, propagated through the mesh, and settled as soon as any node on the network regains a connection to the internet backhaul.
 
-> ⚠️ **Honesty in v0.1:** v0.1 implements the **signed and queued payment
+> ⚠️ **Honesty:** the current version implements the **signed and queued payment
 > intent** — not settlement, nor offline double-spend prevention
 > (impossible without a central registry or consensus). The signature
 > proves who promised what, for later collection. See
@@ -154,22 +157,23 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 3. **Devices Covered:**
    * Smartphones (iOS/Android), smartwatches, IoT devices, notebooks (Windows/Linux/macOS), and Smart TVs (acting as static high-range repeaters inside homes).
 
-> In v0.1, Wi-Fi Direct, BLE, and LoRa exist as **simulated profiles**
+> In v0.2, Wi-Fi Direct, BLE, and LoRa exist as **simulated profiles**
 > (configurable range, latency, and loss) to test the protocol.
-> Real BLE and Wi-Fi Direct (Android) are v0.2 — see
-> [`ROADMAP.md`](ROADMAP.md).
+> Short messages now travel over simulated LoRa as CBOR (~175 bytes
+> instead of ~515 as JSON). Real BLE and Wi-Fi Direct (Android) are the
+> remaining v0.2 work — see [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## ⚠️ Honest Limitations
 
 1. **Real BLE/Wi-Fi Direct/LoRa do not exist in this version** — only simulated (and real TCP on localhost).
-2. **The JSON packet (~350 bytes) does not fit in a 200-byte LoRa frame** — the simulated LoRa rejects packets in v0.1; compact binary encoding or fragmentation is missing (v0.2).
+2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa; long texts (a 500-character text is 676 bytes even as CBOR) still do not fit — fragmentation is missing.
 3. **No anonymity against a global observer** — origin, destination, and time travel in the clear.
 4. **No protection against a malicious node that drops packets**, nor against flooding (DoS) of the mesh.
 5. **No delivery guarantee** — there is no mandatory ACK; the sender does not know if the message arrived.
 6. **Offline payment is not validated or settled** — only the signed intent is recorded (see above).
-7. **E2EE key exchange is manual** (out-of-band) in v0.1 — no PKI or automatic key announcement.
+7. **E2EE key exchange is manual** (out-of-band) in v0.2 — no PKI or automatic key announcement.
 
 Details in [`docs/SPEC.md`](docs/SPEC.md) (section 10) and [`SECURITY.md`](SECURITY.md).
 

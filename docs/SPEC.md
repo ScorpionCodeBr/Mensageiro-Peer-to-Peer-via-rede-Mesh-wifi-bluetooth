@@ -1,9 +1,10 @@
-# ResilientMesh Protocol (RMP) Specification — v0.1
+# ResilientMesh Protocol (RMP) Specification — v0.2 (in progress)
 
 > **Status:** working proof of concept. This specification describes what
-> v0.1 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> v0.2 **actually does** — and marks with ⚠️ what it **does not** do yet.
 > Nothing here is a promise: every claim has a test in `tests/` or a
-> demonstration in `scripts/demo_mesh.py`.
+> demonstration in `scripts/demo_mesh.py`. v0.1 behavior is preserved
+> except where the changelog (section 13) says otherwise.
 
 Official language of the project: **English**.
 
@@ -15,7 +16,7 @@ RMP is an open, decentralized hybrid mesh messaging protocol
 (Wi-Fi / Bluetooth / LoRa) for emergencies: when cellular networks and the
 internet go down, people's own devices form the network.
 
-Principles of v0.1:
+Principles (unchanged since v0.1):
 
 1. **No central server.** There is no registration, login, or central
    authority to send messages. Identity is the public key.
@@ -30,13 +31,16 @@ Principles of v0.1:
 
 ## 2. Packet format
 
-The packet is a **JSON UTF-8** object with the fields below. JSON was chosen
-in v0.1 for being readable, auditable, and easy to implement in any
-language — at the cost of larger packets (see the limitation in 6.3).
+The packet is a **JSON UTF-8** object with the fields below (version 1).
+JSON was chosen in v0.1 for being readable, auditable, and easy to
+implement in any language — at the cost of larger packets. Since v0.2
+there is a second, compact encoding — **CBOR, version 2** (section 2.2)
+— for transports with small frames (LoRa). The logical packet is the
+same in both encodings, and the signature verifies in both.
 
 | Field | Type | Description |
 |---|---|---|
-| `version` | int | Protocol version. v0.1 = `1`. Another version → packet rejected. |
+| `version` | int | Wire version. `1` = JSON, `2` = CBOR. Any other version → packet rejected. |
 | `type` | string | `TEXT`, `LOCATION`, `SOS`, `BROADCAST`, `PAYMENT_INTENT`, `ACK` |
 | `packet_id` | string | UUID (32 hex). Identifies the packet; it is the basis of deduplication. |
 | `origin` | string | `node_id` of the sender (SHA-256 of the public key, section 3). |
@@ -45,7 +49,7 @@ language — at the cost of larger packets (see the limitation in 6.3).
 | `ttl` | int | Remaining hops (default 5, maximum 5). Each retransmission decreases it by 1. At 0, the packet is discarded. |
 | `timestamp` | string | ISO 8601 in UTC, creation time. |
 | `payload` | object | Content, according to the type (section 2.1). |
-| `signature` | string | Ed25519 signature (base64) over the fields above **except `ttl` and the signature itself**, in canonical form (JSON with sorted keys, no spaces). |
+| `signature` | string | Ed25519 signature (base64) over the fields above **except `ttl`, the version and the signature itself**, in canonical form (JSON with sorted keys, no spaces). The version is left out since v0.2 so the same signature verifies in JSON and in CBOR (section 2.2). |
 
 ### Why is the TTL left out of the signature?
 
@@ -54,6 +58,48 @@ signature would stop being valid at the first hop. TTL is not content — it
 is a hop counter — and inflating it gives the attacker no advantage: each
 node retransmits the same `packet_id` only once (deduplication, section 4),
 and the receiver rejects a TTL above the maximum (5).
+
+### 2.2 CBOR encoding (v0.2) — the compact form
+
+The JSON packet is ~515 bytes with its signature — too big for a
+200-byte LoRa frame. The CBOR encoding (``rmp/codec.py``) carries the
+same logical packet in ~175 bytes. Measured sizes (signed packets,
+Ed25519 signature included):
+
+| Packet | JSON (v1) | CBOR (v2) | Fits LoRa (200 B)? |
+|---|---|---|---|
+| TEXT `"hi"` (unicast) | 516 B | 176 B | ✅ yes |
+| SOS `"help"` (broadcast) | 434 B | 146 B | ✅ yes |
+| LOCATION (unicast, no note) | 539 B | 196 B | ✅ yes |
+| BROADCAST (official) | 480 B | 158 B | ✅ yes |
+| TEXT, 500 characters | 1,014 B | 676 B | ❌ no — long texts still do not fit LoRa |
+
+How the size is achieved (a CBOR map with integer keys 1–9):
+
+| Key | Content |
+|---|---|
+| `1` | version (`2`) |
+| `2` | type as an int code (TEXT 0, LOCATION 1, SOS 2, BROADCAST 3, PAYMENT_INTENT 4, ACK 5) |
+| `3` | packet_id, 16 raw bytes (not 32 hex characters) |
+| `4` | origin_pubkey, 32 raw bytes |
+| `5` | destination, 32 raw bytes (or `"*"` for broadcast) |
+| `6` | ttl |
+| `7` | timestamp, int — microseconds since the Unix epoch (integer, not float, so the round-trip is exact) |
+| `8` | payload, encoded per type (TEXT: the bare string; encrypted TEXT: `[ephemeral_pubkey, nonce, ciphertext]`; LOCATION/SOS/BROADCAST: small maps with integer keys; anything else: the dict as-is) |
+| `9` | signature, 64 raw bytes (or null when unsigned) |
+
+Two things are deliberately NOT in the CBOR map:
+
+* **`origin`** — it is the SHA-256 of `origin_pubkey` (section 3), so
+  the decoder recomputes it. That saves 32 bytes and cannot change the
+  meaning.
+* **The version in the signature** — the signature covers the semantic
+  content only (section 2), so the same signature verifies in JSON and
+  in CBOR. A relay can therefore transcode a packet between encodings
+  without the sender's private key: a packet received as JSON over
+  Wi-Fi is forwarded as CBOR over LoRa, and the signature still
+  verifies. `Packet.from_bytes` tells the encodings apart by the first
+  byte (`{` = JSON, anything else = CBOR).
 
 ### 2.1 Message types and `payload`
 
@@ -181,22 +227,22 @@ retransmits them.
 
 ## 6. Transports
 
-A transport is "the radio" over which packets travel. v0.1 defines a
+A transport is "the radio" over which packets travel. RMP defines a
 single abstraction (`TransportProfile`: range, latency, loss, maximum
 size) and four implementations:
 
-| Transport | Status v0.1 | Range | Latency | Loss | Max packet |
+| Transport | Status | Range | Latency | Loss | Max packet |
 |---|---|---|---|---|---|
 | `loopback-tcp` | ✅ **REAL** (TCP localhost) | — | ~0 | 0 | 1 MB |
 | `wifi-direct` | 🟡 **SIMULATED** | 100 m | 10–50 ms | 1% | 1 MB |
 | `ble` | 🟡 **SIMULATED** | 30 m | 50–300 ms | 5% | 512 B |
-| `lora` | 🟡 **SIMULATED** | 3 km | 0.5–2 s | 10% | 200 B |
+| `lora` | 🟡 **SIMULATED** (CBOR since v0.2) | 3 km | 0.5–2 s | 10% | 200 B |
 
 ### 6.1 LoopbackTCP (real)
 
 A real TCP server on `127.0.0.1:port`. Each message is a frame
 (4 bytes of size + JSON). Two nodes in different terminals really talk —
-see `python -m rmp.cli node`. It is the only real transport in v0.1 and
+see `python -m rmp.cli node`. It is the only real transport in v0.2 and
 serves to validate the protocol outside the simulation.
 
 ### 6.2 Simulated medium (`SimulatedMedium`)
@@ -207,15 +253,26 @@ online/offline nodes. Each delivery (or loss) is recorded, so the demo
 can reconstruct the path taken. Nothing here uses a real radio — and
 nothing here pretends to.
 
-### 6.3 ⚠️ LoRa and packet size
+### 6.3 LoRa and packet size — fixed for short messages in v0.2
 
-**Real limitation, found during testing:** an RMP packet in JSON
-with an Ed25519 signature is **~350 bytes** — it does not fit in a
-200-byte LoRa frame, even with short text. In v0.1, the simulated LoRa
-**rejects** these packets (and the test `test_lora_pacote_json_nao_cabe_na_v01`
-proves it). For LoRa to really work, v0.2 needs compact binary encoding
-(e.g. CBOR) or fragmentation with reassembly — see ROADMAP.md. We do not
-hide the problem: it is in the code, in the tests, and in this document.
+**What v0.1 found (still true for JSON):** an RMP packet in JSON with
+an Ed25519 signature is **~515 bytes** — it does not fit in a 200-byte
+LoRa frame, even with short text. Raw JSON bytes sent over simulated
+LoRa are still rejected (the test
+`test_lora_pacote_json_nao_cabe_na_v01` proves it).
+
+**What v0.2 fixed:** the CBOR encoding (section 2.2) shrinks the same
+packet to **~175 bytes**, so short TEXT, SOS, LOCATION and BROADCAST
+packets now travel over (simulated) LoRa. Nodes send CBOR on LoRa and
+keep JSON on the other transports; `Packet.from_bytes` accepts both.
+The tests `test_lora_cbor_cabe_na_v02` and `test_lora_cbor_sos_chega`
+prove the delivery.
+
+**What is still not fixed:** long content still does not fit — a
+500-character text is 676 bytes even as CBOR. Fitting those needs
+fragmentation with reassembly, which is still future work (see
+ROADMAP.md). Nothing here uses a real LoRa radio yet — the transport
+is simulated.
 
 ### 6.4 Note on TCP and store-and-forward
 
@@ -308,7 +365,9 @@ Honest list — each item is a real limitation, not a detail:
 4. **No delivery guarantee.** Without mandatory ACK, the sender does not
    know if it arrived. Store-and-forward retries, but does not guarantee.
 5. **No offline payment validation** (section 8).
-6. **LoRa does not carry JSON packets** (section 6.3).
+6. **LoRa carries CBOR packets, not JSON ones** (section 6.3). JSON
+   packets (~515 bytes) still do not fit a 200-byte LoRa frame, and
+   long texts do not fit even as CBOR — fragmentation is still missing.
 7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.2
    (Android). v0.1 proves the protocol, not the radio.
 8. **Keys without rotation or revocation.** If an official key leaks,
@@ -326,7 +385,7 @@ See also `SECURITY.md` (full threat model).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q        # 61 tests
+.venv/bin/python -m pytest -q        # 79 tests
 .venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward
 .venv/bin/python -m rmp.cli demo
 ```
@@ -348,7 +407,8 @@ Two real nodes over TCP (two terminals):
 
 ```
 rmp/
-  packet.py      packet format, signing, serialization
+  packet.py      packet format, signing, serialization (JSON + CBOR)
+  codec.py       compact CBOR encoding (v0.2) — LoRa-sized packets
   crypto.py      Ed25519, X25519 + ChaCha20-Poly1305
   identity.py    node keys, node_id, PEM persistence
   router.py      controlled flooding, dedup, TTL
@@ -359,6 +419,31 @@ rmp/
   broadcast.py   authenticated official channel
   cli.py         command line (keygen, demo, node)
 scripts/demo_mesh.py   mesh demonstration (3 scenarios)
-tests/                 61 pytest tests
+tests/                 79 pytest tests
 docs/SPEC.md           this document
 ```
+
+---
+
+## 13. Changelog
+
+### v0.2 (in progress, Dec/2026)
+
+* **CBOR encoding** (`rmp/codec.py`, section 2.2): the same packet in
+  ~175 bytes instead of ~515, so short messages fit a 200-byte LoRa
+  frame. Nodes send CBOR over LoRa and JSON elsewhere;
+  `Packet.from_bytes` accepts both.
+* **Encoding-independent signature:** the protocol version left the
+  signed fields, so one signature verifies in JSON and in CBOR, and a
+  relay can transcode without the sender's private key.
+* **Compatibility break (accepted):** packets signed by v0.1 do NOT
+  verify under v0.2, because v0.1 signed the version field and v0.2
+  does not. v0.1 was a local proof of concept, never deployed, so no
+  real network is affected.
+* Dependency added: `cbor2>=6` (see `requirements.txt`).
+
+### v0.1 (Dec/2026)
+
+* First working proof of concept: signed JSON packets, controlled
+  flooding, store-and-forward, E2EE, simulated transports + real TCP,
+  SOS, official channel, signed payment intent. 61 tests.

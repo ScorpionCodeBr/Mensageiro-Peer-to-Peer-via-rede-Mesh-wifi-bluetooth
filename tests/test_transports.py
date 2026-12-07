@@ -48,23 +48,63 @@ def test_lora_rejeita_pacote_grande():
 
 
 def test_lora_pacote_json_nao_cabe_na_v01():
-    """HONEST LIMITATION of v0.1: an RMP packet in JSON with an Ed25519
-    signature is ~350 bytes — it doesn't fit in a 200-byte LoRa frame, even
-    with short text. The simulated LoRa rejects the packet and records why.
-    Fixing this (compact binary encoding or fragmentation) is v0.2 work
-    — see SPEC, section 6.3, and ROADMAP.md."""
+    """HONEST LIMITATION (still true in v0.2 for the JSON encoding): an RMP
+    packet in JSON with an Ed25519 signature is ~515 bytes — it doesn't
+    fit in a 200-byte LoRa frame, even with short text. Raw JSON bytes
+    sent over simulated LoRa are rejected, and the reason is recorded.
+    Since v0.2, nodes send CBOR over LoRa instead (see
+    `test_lora_cbor_cabe_na_v02`); the JSON encoding itself still
+    doesn't fit — see SPEC, section 6.3."""
+    from rmp.identity import Identity
+    from rmp.packet import Packet, PacketType
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium, profiles=[LORA])
+    b = make_node("B", medium=medium, profiles=[LORA])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 1000, 0)  # within LoRa range
+    ident = Identity.generate("legacy")
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=b.node_id,
+        payload={"encrypted": False, "text": "hi"},
+    )
+    pkt.sign(ident.sign)
+    assert len(pkt.to_bytes()) > LORA.max_payload_bytes
+    reached = medium.transmit(a.node_id, LORA, pkt.to_bytes(), pkt.packet_id)
+    assert not reached
+    assert not any(p.packet_id == pkt.packet_id for p in b.inbox)
+    assert any(
+        rec.packet_id == pkt.packet_id and "too large" in rec.reason
+        for rec in medium.deliveries
+    )
+
+
+def test_lora_cbor_cabe_na_v02():
+    """v0.2 fix: the same short text, now encoded as CBOR by the node,
+    fits the 200-byte LoRa frame and is delivered."""
     medium = SimulatedMedium(seed=1)
     a = make_node("A", medium=medium, profiles=[LORA])
     b = make_node("B", medium=medium, profiles=[LORA])
     medium.set_position(a.node_id, 0, 0)
     medium.set_position(b.node_id, 1000, 0)  # within LoRa range
     pkt = a.send_text(b.node_id, "hi")
-    assert len(pkt.to_bytes()) > LORA.max_payload_bytes
-    assert not any(p.packet_id == pkt.packet_id for p in b.inbox)
-    assert any(
-        rec.packet_id == pkt.packet_id and "too large" in rec.reason
-        for rec in medium.deliveries
-    )
+    assert len(pkt.to_cbor()) < LORA.max_payload_bytes
+    assert any(p.packet_id == pkt.packet_id for p in b.inbox)
+
+
+def test_lora_cbor_sos_chega():
+    """v0.2: an SOS broadcast over LoRa (CBOR) reaches every node in range."""
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium, profiles=[LORA])
+    b = make_node("B", medium=medium, profiles=[LORA])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 1000, 0)  # within LoRa range
+    pkt = a.send_sos("help")
+    assert len(pkt.to_cbor()) < LORA.max_payload_bytes
+    assert any(p.packet_id == pkt.packet_id for p in b.inbox)
 
 
 def test_ble_alcance_curto():

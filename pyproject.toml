@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rmp"
-version = "0.1.0"
+version = "0.2.0"
 description = "ResilientMesh Protocol (RMP) — hybrid mesh messaging (Wi-Fi/Bluetooth/LoRa) for emergencies"
 readme = "README.md"
 license = "MIT"
@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 authors = [{ name = "ScorpionCodeBr" }]
 dependencies = [
     "cryptography>=42",
+    "cbor2>=6",
 ]
 
 [project.optional-dependencies]

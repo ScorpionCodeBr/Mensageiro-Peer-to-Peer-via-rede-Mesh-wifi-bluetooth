@@ -1,0 +1,259 @@
+"""Tests for the compact CBOR packet encoding (rmp/codec.py, v0.2).
+
+The point of CBOR: the JSON packet (~515 bytes with signature) does
+not fit a 200-byte LoRa frame; the CBOR packet (~175 bytes) does — same
+logical packet, same signature.
+"""
+
+import cbor2
+import pytest
+
+from rmp import crypto
+from rmp.codec import CBOR_VERSION, decode_packet, encode_packet
+from rmp.identity import Identity
+from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
+from rmp.payment import create_intent
+
+
+def _signed_packet(pkt_type=PacketType.TEXT, destination=None, payload=None):
+    ident = Identity.generate("test")
+    pkt = Packet(
+        type=pkt_type,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=destination if destination is not None else "destination",
+        payload=payload if payload is not None else {"text": "hi"},
+    )
+    pkt.sign(ident.sign)
+    return ident, pkt
+
+
+def _real_destination():
+    return Identity.generate("dest").node_id
+
+
+def test_cbor_round_trip_texto():
+    """CBOR -> packet keeps everything, and the signature stays valid."""
+    ident, pkt = _signed_packet(
+        destination=_real_destination(), payload={"encrypted": False, "text": "hi"}
+    )
+    restored = Packet.from_cbor(pkt.to_cbor())
+    assert restored.packet_id == pkt.packet_id
+    assert restored.type == pkt.type
+    assert restored.origin == pkt.origin
+    assert restored.destination == pkt.destination
+    assert restored.payload == pkt.payload
+    assert restored.ttl == pkt.ttl
+    assert restored.timestamp == pkt.timestamp
+    assert restored.signature == pkt.signature
+    assert restored.verify(crypto.verify_signature)
+
+
+def test_cbor_round_trip_todos_os_tipos():
+    """Every message type survives a CBOR round-trip with its payload intact."""
+    dest = _real_destination()
+    cases = [
+        (PacketType.TEXT, dest, {"encrypted": False, "text": "hello mesh"}),
+        (PacketType.LOCATION, dest, {"latitude": -16.68, "longitude": -49.25, "note": ""}),
+        (PacketType.LOCATION, dest, {"latitude": 0.0, "longitude": 0.0, "note": "shelter"}),
+        (PacketType.SOS, BROADCAST_DESTINATION, {"text": "help"}),
+        (
+            PacketType.SOS,
+            BROADCAST_DESTINATION,
+            {"text": "help", "latitude": -16.68, "longitude": -49.25},
+        ),
+        (
+            PacketType.BROADCAST,
+            BROADCAST_DESTINATION,
+            {"text": "bridge closed", "category": "alert", "official": True},
+        ),
+        (PacketType.ACK, dest, {"packet_id": "abc123"}),
+    ]
+    for pkt_type, destination, payload in cases:
+        ident, pkt = _signed_packet(pkt_type, destination, payload)
+        restored = Packet.from_bytes(pkt.to_cbor())
+        assert restored.type == pkt.type
+        assert restored.payload == pkt.payload, pkt_type
+        assert restored.verify(crypto.verify_signature), pkt_type
+
+
+def test_cbor_round_trip_texto_cifrado():
+    """An encrypted TEXT packet round-trips through CBOR and still decrypts."""
+    import base64
+
+    sender = Identity.generate("sender")
+    receiver = Identity.generate("receiver")
+    from rmp.node import Node
+
+    node = Node(receiver)
+    # Build the encrypted payload the same way Node.send_text does.
+    envelope = crypto.encrypt_for(
+        crypto.encryption_public_key_bytes(receiver.encryption_key),
+        "secret".encode(),
+    )
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=sender.node_id,
+        origin_pubkey=sender.public_key_bytes,
+        destination=receiver.node_id,
+        payload={
+            "encrypted": True,
+            "ephemeral_pubkey": base64.b64encode(envelope["ephemeral_pubkey"]).decode(),
+            "nonce": base64.b64encode(envelope["nonce"]).decode(),
+            "ciphertext": base64.b64encode(envelope["ciphertext"]).decode(),
+        },
+    )
+    pkt.sign(sender.sign)
+    restored = Packet.from_bytes(pkt.to_cbor())
+    assert restored.verify(crypto.verify_signature)
+    assert node.decrypt_text(restored) == "secret"
+
+
+def test_cbor_round_trip_pagamento():
+    """A signed payment intent travels inside a CBOR packet intact."""
+    payer = Identity.generate("payer")
+    payee = Identity.generate("payee")
+    intent = create_intent(payer, payee.node_id, 1500, memo="bread")
+    pkt = intent.to_packet(payer)
+    restored = Packet.from_bytes(pkt.to_cbor())
+    assert restored.type == PacketType.PAYMENT_INTENT
+    assert restored.verify(crypto.verify_signature)
+    from rmp.payment import PaymentIntent
+
+    restored_intent = PaymentIntent.from_packet(restored)
+    assert restored_intent.amount == 1500
+    assert restored_intent.verify(payer.public_key_bytes)
+
+
+def test_cbor_texto_curto_cabe_no_lora():
+    """Short TEXT (unicast): CBOR < 200 bytes (target < 180), JSON does not fit."""
+    _, pkt = _signed_packet(
+        destination=_real_destination(), payload={"encrypted": False, "text": "hi"}
+    )
+    assert len(pkt.to_bytes()) > 200
+    assert len(pkt.to_cbor()) < 200
+    assert len(pkt.to_cbor()) < 180
+
+
+def test_cbor_sos_cabe_no_lora():
+    """SOS broadcast: CBOR < 200 bytes, JSON does not fit."""
+    _, pkt = _signed_packet(
+        PacketType.SOS, BROADCAST_DESTINATION, {"text": "help"}
+    )
+    assert len(pkt.to_bytes()) > 200
+    assert len(pkt.to_cbor()) < 200
+
+
+def test_cbor_localizacao_curta_cabe_no_lora():
+    """Short LOCATION (unicast, no note): CBOR < 200 bytes."""
+    _, pkt = _signed_packet(
+        PacketType.LOCATION,
+        _real_destination(),
+        {"latitude": -16.68, "longitude": -49.25, "note": ""},
+    )
+    assert len(pkt.to_cbor()) < 200
+
+
+def test_cbor_usa_versao_2():
+    """The CBOR map carries version 2 (JSON stays version 1)."""
+    _, pkt = _signed_packet()
+    data = cbor2.loads(pkt.to_cbor())
+    assert data[1] == CBOR_VERSION == 2
+    assert pkt.to_dict()["version"] == 1
+
+
+def test_cbor_rejeita_versao_desconhecida():
+    """A CBOR packet claiming version 3 is rejected."""
+    _, pkt = _signed_packet()
+    data = cbor2.loads(pkt.to_cbor())
+    data[1] = 3
+    with pytest.raises(ValueError):
+        decode_packet(cbor2.dumps(data))
+
+
+def test_cbor_rejeita_tipo_desconhecido():
+    """A CBOR packet with an unknown type code is rejected."""
+    _, pkt = _signed_packet()
+    data = cbor2.loads(pkt.to_cbor())
+    data[2] = 99
+    with pytest.raises(ValueError):
+        decode_packet(cbor2.dumps(data))
+
+
+def test_cbor_adulterar_payload_invalida_assinatura():
+    """Changing the text inside a CBOR packet invalidates the signature."""
+    _, pkt = _signed_packet(
+        destination=_real_destination(), payload={"encrypted": False, "text": "original"}
+    )
+    raw = bytearray(pkt.to_cbor())
+    # The text "original" travels as a CBOR string: flip one letter.
+    idx = bytes(raw).find(b"original")
+    assert idx > 0
+    raw[idx] = ord("X")
+    restored = Packet.from_bytes(bytes(raw))
+    assert restored.payload["text"] == "Xriginal"
+    assert restored.verify(crypto.verify_signature) is False
+
+
+def test_cbor_adulterar_assinatura_invalida_assinatura():
+    """Flipping one byte of the CBOR signature invalidates it."""
+    _, pkt = _signed_packet()
+    raw = bytearray(pkt.to_cbor())
+    raw[-1] ^= 0xFF
+    restored = Packet.from_bytes(bytes(raw))
+    assert restored.verify(crypto.verify_signature) is False
+
+
+def test_cbor_sem_assinatura_nao_verifica():
+    """A CBOR packet without a signature does not verify."""
+    ident = Identity.generate("test")
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination="x",
+        payload={"text": "hi"},
+    )
+    assert Packet.from_bytes(pkt.to_cbor()).verify(crypto.verify_signature) is False
+
+
+def test_interoperabilidade_json_cbor():
+    """JSON -> CBOR -> JSON: same logical packet, same signature, valid in both.
+
+    This is what lets a relay transcode: a packet received as JSON over
+    Wi-Fi can be forwarded as CBOR over LoRa without the sender's key.
+    """
+    _, pkt = _signed_packet(
+        destination=_real_destination(), payload={"encrypted": False, "text": "hi"}
+    )
+    via_json = Packet.from_bytes(pkt.to_bytes())
+    via_cbor = Packet.from_bytes(via_json.to_cbor())
+    back_to_json = Packet.from_bytes(via_cbor.to_bytes())
+    for restored in (via_json, via_cbor, back_to_json):
+        assert restored.packet_id == pkt.packet_id
+        assert restored.origin == pkt.origin
+        assert restored.destination == pkt.destination
+        assert restored.payload == pkt.payload
+        assert restored.timestamp == pkt.timestamp
+        assert restored.signature == pkt.signature
+        assert restored.verify(crypto.verify_signature)
+
+
+def test_from_bytes_detecta_o_formato():
+    """from_bytes accepts JSON and CBOR without the caller saying which."""
+    _, pkt = _signed_packet()
+    assert Packet.from_bytes(pkt.to_bytes()).packet_id == pkt.packet_id
+    assert Packet.from_bytes(pkt.to_cbor()).packet_id == pkt.packet_id
+    with pytest.raises(ValueError):
+        Packet.from_bytes(b"this is not json")
+    with pytest.raises(ValueError):
+        Packet.from_bytes(b"\xa9\x01\x02")  # truncated CBOR map
+
+
+def test_cbor_origem_e_derivada_da_chave():
+    """The CBOR encoding omits `origin`: the decoder recomputes it from the key."""
+    _, pkt = _signed_packet()
+    data = cbor2.loads(pkt.to_cbor())
+    assert 4 in data  # origin_pubkey is present
+    assert crypto.node_id_from_public_key(data[4]) == pkt.origin
+    assert Packet.from_cbor(pkt.to_cbor()).origin == pkt.origin

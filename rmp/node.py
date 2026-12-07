@@ -27,6 +27,7 @@ from rmp.router import Router
 from rmp.store import PacketStore
 from rmp.transports import (
     LOOPBACK,
+    LORA,
     LoopbackTCPTransport,
     SimulatedMedium,
     TransportProfile,
@@ -215,8 +216,12 @@ class Node:
         reached: set[str] = set()
         if self.medium is not None:
             for profile in self.profiles:
+                # LoRa frames are only 200 bytes: packets sent over LoRa
+                # use the compact CBOR encoding (v0.2, see rmp/codec.py);
+                # the other transports keep JSON.
+                profile_raw = packet.to_cbor() if profile.name == LORA.name else raw
                 reached |= self.medium.transmit(
-                    self.node_id, profile, raw, packet.packet_id
+                    self.node_id, profile, profile_raw, packet.packet_id
                 )
         if self._tcp is not None:
             # TCP: an address cannot be mapped to a node_id with certainty

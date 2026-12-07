@@ -18,7 +18,7 @@ and update docs/SPEC.md (section 10) or the module docstring if it applies. -->
 
 ## Checklist
 
-- [ ] `pytest -q` passes (61 tests, all green).
+- [ ] `pytest -q` passes (79 tests, all green).
 - [ ] The demo (`scripts/demo_mesh.py`) still passes.
 - [ ] New behavior has a test in `tests/`.
 - [ ] Code comments are in simple American English and explain the *why*.

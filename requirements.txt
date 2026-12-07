@@ -1,3 +1,4 @@
-# RMP v0.1 dependencies (Python 3.11+)
+# RMP dependencies (Python 3.11+)
 cryptography>=42
+cbor2>=6
 pytest>=8

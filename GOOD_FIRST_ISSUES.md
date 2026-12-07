@@ -6,7 +6,7 @@ and points to the exact files. No mesh experience required — but read
 first: **never present a simulated transport as real, and never promise
 safety the protocol does not provide.**
 
-Rules for all tasks: `pytest -q` must stay green (61 tests), the demo
+Rules for all tasks: `pytest -q` must stay green (79 tests), the demo
 (`scripts/demo_mesh.py`) must still pass, comments in simple American
 English, and **do not rename identifiers** — no function, variable, class,
 file, CLI flag, packet type, or protocol field/category names change.
@@ -18,11 +18,11 @@ file, CLI flag, packet type, or protocol field/category names change.
 **Why:** users and bug reporters need a one-command way to say which
 version they run. There is currently no version flag at all.
 
-**Files:** `rmp/cli.py` (the `main()` argument parser; version is `0.1.0`
+**Files:** `rmp/cli.py` (the `main()` argument parser; version is `0.2.0`
 in `pyproject.toml`), new `tests/test_cli.py` (no CLI tests exist yet).
 
 **Acceptance criteria:**
-- `python -m rmp.cli --version` prints `rmp 0.1.0` (or equivalent) and exits 0.
+- `python -m rmp.cli --version` prints `rmp 0.2.0` (or equivalent) and exits 0.
 - `python -m rmp.cli --help` still lists the `keygen`, `demo`, and `node` subcommands.
 - A test in `tests/test_cli.py` asserts the version output.
 
@@ -67,23 +67,17 @@ the smallest useful piece of that.
 - Tests cover: burst above the limit gets dropped, traffic under the limit
   passes, different origins have independent limits.
 
-## 4. Write a packet-size breakdown report (LoRa fit)
+## 4. ~~Write a packet-size breakdown report (LoRa fit)~~ — ✅ DONE in v0.2
 
-**Why:** a signed JSON packet is ~350 bytes and does not fit a 200-byte
-LoRa frame (`docs/SPEC.md`, section 6.3; proven by
-`test_lora_rejeita_pacote_grande` in `tests/test_transports.py`). The v0.2
-fix is compact binary encoding (e.g. CBOR) or fragmentation — but nobody
-has measured *where* the bytes go. This report guides that work.
-
-**Files:** new `scripts/packet_size.py` (or a test in `tests/test_packet.py`),
-using `rmp/packet.py` (`Packet`, `canonical_bytes`).
-
-**Acceptance criteria:**
-- Builds a typical signed `TEXT` packet and an `SOS` packet and prints the
-  byte size of each field (`signature`, `origin_pubkey`, `payload`, …)
-  and the total, plus the 200-byte LoRa limit for comparison.
-- No behavior change: this only measures and reports.
-- Output is deterministic (fixed keys/text, no randomness in the sizes).
+**What was done:** the compact CBOR encoding (`rmp/codec.py`) shrank the
+signed packet from ~515 bytes (JSON) to ~175 bytes, so short messages
+now fit a 200-byte LoRa frame. The measured size table is in
+[`docs/SPEC.md`](docs/SPEC.md) (section 2.2), and the size tests are in
+`tests/test_codec.py` (`test_cbor_texto_curto_cabe_no_lora`,
+`test_cbor_sos_cabe_no_lora`). The remaining gap is fragmentation with
+reassembly for long texts (a 500-character text is 676 bytes even as
+CBOR) — see [`ROADMAP.md`](ROADMAP.md); that is a bigger task, discuss
+it in an issue first.
 
 ## 5. Add a `--seed` flag to the demo command
 
@@ -139,5 +133,5 @@ encrypted message. New contributors keep asking how it is used.
 ---
 
 *Want something bigger? See [`ROADMAP.md`](ROADMAP.md) (v0.2: real BLE /
-Wi-Fi Direct on Android, compact encoding, signed presence beacons) and
-open an issue first to discuss the approach before writing code.*
+Wi-Fi Direct on Android, signed presence beacons — compact encoding ✅
+done) and open an issue first to discuss the approach before writing code.*

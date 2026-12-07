@@ -15,16 +15,20 @@
 * 61 pytest tests, honest SPEC, MIT LICENSE.
 
 **Known limitations of v0.1:** JSON packet does not fit LoRa
-(200 bytes); no real radio; no presence beacons; no rate
+(200 bytes) — fixed for short messages in v0.2 (CBOR, ~175 bytes);
+no real radio; no presence beacons; no rate
 limiting against DoS; no PKI/automatic key exchange.
 
-## v0.2 — Real radio and compact packets
+## v0.2 — Real radio and compact packets (in progress)
 
 * **Real BLE and Wi-Fi Direct on Android** (demo app):
   discovery, pairing, and packet exchange between two phones without
   internet.
-* **Compact binary encoding** (e.g. CBOR) or **fragmentation with
-  reassembly**, so the packet fits LoRa (200 bytes).
+* **Compact binary encoding** (CBOR) ✅ **done** — the packet is now
+  ~175 bytes instead of ~515, so short messages fit LoRa (200 bytes);
+  nodes send CBOR over LoRa and JSON elsewhere; the same signature
+  verifies in both encodings. Still missing: fragmentation with
+  reassembly, for long texts.
 * **Signed presence beacons** (periodic "I'm here" announcement +
   X25519 public key) — the basis for automatic E2EE key exchange
   and neighbor discovery.

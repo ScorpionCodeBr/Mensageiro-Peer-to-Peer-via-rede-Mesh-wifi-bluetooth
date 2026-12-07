@@ -3,13 +3,15 @@
 <!-- Tagline atraente e de alto impacto -->
 **Um protocolo aberto e descentralizado de rede mesh híbrida (Wi-Fi/Bluetooth/LoRa) para mensageria de emergência, resiliência em desastres naturais e contingência financeira offline.**
 
-> **Status — v0.1 (dez/2026): prova de conceito funcional.** O núcleo do
-> protocolo existe e funciona: pacotes assinados, roteamento multi-hop,
+> **Status — v0.2 (em andamento, dez/2026).** O núcleo do protocolo
+> existe e funciona: pacotes assinados, roteamento multi-hop,
 > store-and-forward, cifra de ponta a ponta, canal oficial autenticado e
-> intenção de pagamento assinada. Os transportes de rádio (BLE e LoRa)
-> são **simulados** nesta versão; o único transporte real é TCP sobre
-> localhost. Leia as [limitações honestas](#-limitações-honestas) antes
-> de usar — um protocolo de emergência que exagera é perigoso.
+> intenção de pagamento assinada — mais a codificação compacta CBOR:
+> uma mensagem curta tem agora ~175 bytes em vez de ~515, então cabe
+> num frame LoRa de 200 bytes (ver abaixo). Os transportes de rádio (BLE
+> e LoRa) são **simulados** nesta versão; o único transporte real é TCP
+> sobre localhost. Leia as [limitações honestas](#-limitações-honestas)
+> antes de usar — um protocolo de emergência que exagera é perigoso.
 
 ---
 
@@ -23,11 +25,11 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ---
 
-## 🚀 Como rodar a v0.1 (3 comandos)
+## 🚀 Como rodar (3 comandos)
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 61 testes — todos passam
+.venv/bin/python -m pytest -q           # 79 testes — todos passam
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS e store-and-forward
 ```
 
@@ -48,11 +50,12 @@ Dois nós **reais** conversando por TCP (dois terminais):
 
 ---
 
-## 🏛️ Arquitetura (v0.1)
+## 🏛️ Arquitetura (v0.2)
 
 ```
 rmp/
-  packet.py      formato do pacote, assinatura, serialização
+  packet.py      formato do pacote, assinatura, serialização (JSON + CBOR)
+  codec.py       codificação compacta CBOR — o pacote com ~175 bytes, cabe no LoRa
   crypto.py      Ed25519 (assinatura) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    chaves do nó; node_id = SHA-256 da chave pública
   router.py      inundação controlada (dedup por id + TTL + store-and-forward)
@@ -66,7 +69,7 @@ rmp/
 
 **Especificação completa:** [`docs/SPEC.md`](docs/SPEC.md) — formato do
 pacote, tipos de mensagem, roteamento, criptografia, transportes,
-pagamentos e o que a v0.1 **não** faz.
+pagamentos e o que a versão atual **não** faz ainda.
 
 **Como funciona, em 30 segundos:** cada nó tem uma identidade (chave
 pública); toda mensagem é assinada e viaja em pacotes com TTL; quem
@@ -87,7 +90,7 @@ quando ele voltar.
 * **Contingência Bancária:** Em situações de isolamento de rede, a atividade econômica local trava. O RMP prevê uma camada criptográfica para permitir o enfileiramento e a validação ponta a ponto de transações financeiras críticas (como fluxos de pagamentos e transferências essenciais).
 * **Sincronização Assíncrona:** As transações são assinadas digitalmente de forma offline, propagadas pela malha mesh e liquidadas assim que qualquer nó da rede restabelecer conexão com o backhaul da internet.
 
-> ⚠️ **Honestidade da v0.1:** a v0.1 implementa a **intenção de pagamento
+> ⚠️ **Honestidade:** a versão atual implementa a **intenção de pagamento
 > assinada e enfileirada** — não a liquidação, nem a prevenção de gasto
 > duplo offline (impossível sem registro central ou consenso). A assinatura
 > prova quem prometeu e o quê, para cobrança posterior. Ver
@@ -111,22 +114,23 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 3. **Dispositivos Abrangidos:**
    * Smartphones (iOS/Android), smartwatches, aparelhos IoT, notebooks (Windows/Linux/macOS) e Smart TVs (atuando como repetidores estáticos de alto alcance dentro de residências).
 
-> Na v0.1, Wi-Fi Direct, BLE e LoRa existem como **perfis simulados**
+> Na v0.2, Wi-Fi Direct, BLE e LoRa existem como **perfis simulados**
 > (alcance, latência e perda configuráveis) para testar o protocolo.
-> BLE e Wi-Fi Direct reais (Android) são a v0.2 — ver
-> [`ROADMAP.md`](ROADMAP.md).
+> Mensagens curtas agora viajam pelo LoRa simulado como CBOR (~175 bytes
+> em vez de ~515 como JSON). BLE e Wi-Fi Direct reais (Android) são o
+> restante da v0.2 — ver [`ROADMAP.md`](ROADMAP.md).
 
 ---
 
 ## ⚠️ Limitações honestas
 
 1. **BLE/Wi-Fi Direct/LoRa reais não existem nesta versão** — só simulados (e TCP real em localhost).
-2. **O pacote JSON (~350 bytes) não cabe num frame LoRa de 200 bytes** — o LoRa simulado rejeita pacotes na v0.1; falta codificação binária compacta ou fragmentação (v0.2).
+2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa; textos longos (um texto de 500 caracteres tem 676 bytes mesmo como CBOR) ainda não cabem — falta fragmentação.
 3. **Sem anonimato contra observador global** — origem, destino e horário viajam legíveis.
 4. **Sem proteção contra nó malicioso que descarta pacotes**, nem contra inundação (DoS) da malha.
 5. **Sem garantia de entrega** — não há ACK obrigatório; o remetente não sabe se a mensagem chegou.
 6. **Pagamento offline não é validado nem liquidado** — só a intenção assinada é registrada (ver acima).
-7. **Troca de chaves E2EE é manual** (fora da banda) na v0.1 — não há PKI nem anúncio automático de chaves.
+7. **Troca de chaves E2EE é manual** (fora da banda) na v0.2 — não há PKI nem anúncio automático de chaves.
 
 Detalhes em [`docs/SPEC.md`](docs/SPEC.md) (seção 10) e [`SECURITY.md`](SECURITY.md).
 
