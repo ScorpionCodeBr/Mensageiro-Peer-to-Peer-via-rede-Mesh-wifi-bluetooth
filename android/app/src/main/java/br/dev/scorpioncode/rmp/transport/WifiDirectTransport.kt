@@ -1,0 +1,696 @@
+// ResilientMesh Protocol (RMP) — v0.6: real Wi-Fi Direct transport.
+//
+// Implements the core `RmpTransport` interface (see
+// android/core/.../rmp/Transport.kt) over real Wi-Fi Direct (Wi-Fi
+// P2P). The transport knows nothing about packets, fragments, ACKs or
+// beacons — it moves raw frames and delivers received frames unchanged.
+//
+// Framing matches the Python LoopbackTCP transport
+// (rmp/transports.py): each frame on the wire is a 4-byte big-endian
+// length followed by exactly that many bytes. Keeping the same framing
+// means the same parser works on both sides.
+//
+// Topology: Wi-Fi Direct has no true broadcast — one phone must be the
+// group owner (GO) and every other phone connects to it. The GO is
+// the relay hub: a frame sent to the GO is forwarded to every other
+// connected client. A client sends its frames to the GO, which relays
+// them. This is a star, not a mesh, at the radio layer; multi-hop
+// meshing stays the protocol layer's job.
+//
+// NOT compiled or run on this machine: no Android SDK is installed
+// here and no phone was available. See the VERIFY IN ANDROID STUDIO
+// comments and android/app/Battery.md before any claim is made.
+package br.dev.scorpioncode.rmp.transport
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pDeviceList
+import android.net.wifi.p2p.WifiP2pInfo
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Log
+import androidx.core.content.ContextCompat
+import br.dev.scorpioncode.rmp.RmpTransport
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Wi-Fi Direct transport for RMP.
+ *
+ * @param context Any context; the application context is kept, so
+ *   passing an Activity does not leak it.
+ * @param onError Best-effort error sink. The [RmpTransport] interface
+ *   has no error callback, so failures that happen after [start]
+ *   (group dropped, relay socket died) are reported here instead of
+ *   being swallowed. Defaults to logging only.
+ */
+class WifiDirectTransport(
+    context: Context,
+    private val onError: (String) -> Unit = { Log.e(TAG, it) },
+) : RmpTransport {
+
+    override val name: String = "wifi-direct"
+
+    /**
+     * Largest single frame this transport accepts. 1 MB matches the
+     * Python simulated profiles; a TCP stream has no small packet
+     * limit, but an unbounded frame would let one peer exhaust memory,
+     * so the length prefix is capped and oversized frames are dropped
+     * with the connection closed.
+     */
+    override val maxPayloadBytes: Int = 1_000_000
+
+    private val appContext: Context = context.applicationContext
+    private val manager: WifiP2pManager? =
+        appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+
+    // The WifiP2pManager channel. initialize() must be called once;
+    // a null channel means Wi-Fi Direct is unavailable on this device.
+    private var channel: WifiP2pManager.Channel? = null
+
+    @Volatile
+    private var onReceive: ((ByteArray) -> Unit)? = null
+
+    @Volatile
+    private var running = false
+
+    /** True once a Wi-Fi Direct group exists and we are part of it. */
+    @Volatile
+    private var grouped = false
+
+    /** True when this phone is the group owner (the relay hub). */
+    @Volatile
+    private var isGroupOwner = false
+
+    /** Address of the group owner; null while we are the GO or ungrouped. */
+    @Volatile
+    private var groupOwnerAddress: InetAddress? = null
+
+    // Reconnection attempts since the group last dropped. Reset on
+    // every successful group formation; capped so a phone in an empty
+    // field does not retry forever.
+    private val reconnectAttempts = AtomicInteger(0)
+
+    private var workerThread: HandlerThread? = null
+    private var worker: Handler? = null
+
+    // Sockets. The GO keeps one accepted socket per client; a client
+    // keeps one socket to the GO. All socket I/O runs on plain
+    // background threads, never on the main thread (Android throws
+    // NetworkOnMainThreadException otherwise).
+    private var serverSocket: ServerSocket? = null
+    private var serverThread: Thread? = null
+    private val clientSockets = ConcurrentHashMap<String, Socket>()
+    private var uplinkSocket: Socket? = null
+    private var uplinkOut: DataOutputStream? = null
+
+    // Set while a group is being formed, so a second create/connect
+    // attempt cannot race the first.
+    private val formingGroup = AtomicBoolean(false)
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                    val state = intent.getIntExtra(
+                        WifiP2pManager.EXTRA_WIFI_STATE,
+                        WifiP2pManager.WIFI_P2P_STATE_DISABLED,
+                    )
+                    if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED && running) {
+                        // Wi-Fi was turned off under us. Stop cleanly
+                        // instead of calling a dead manager.
+                        onError("Wi-Fi was turned off; Wi-Fi Direct transport stopped.")
+                        stop()
+                    }
+                }
+                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                    // Peers appeared, vanished, or changed state.
+                    // Ask for the fresh list; the listener decides
+                    // whether to join an existing group.
+                    requestPeers()
+                }
+                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                    // VERIFY IN ANDROID STUDIO: EXTRA_WIFI_P2P_INFO
+                    // is the documented extra for this broadcast, but
+                    // confirm it is populated on API 34 (the older
+                    // EXTRA_NETWORK_INFO / NetworkInfo path is
+                    // deprecated and must not be relied on).
+                    @Suppress("DEPRECATION")
+                    val info = intent.getParcelableExtra<WifiP2pInfo>(
+                        WifiP2pManager.EXTRA_WIFI_P2P_INFO
+                    ) ?: return
+                    onConnectionInfo(info)
+                }
+                WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
+                    // Our own device record changed (name, status).
+                    // Nothing to do: group state comes from the
+                    // connection broadcast, not from this one.
+                }
+            }
+        }
+    }
+
+    private val peerListListener = WifiP2pManager.PeerListListener { peers ->
+        onPeersAvailable(peers)
+    }
+
+    private val channelListener = WifiP2pManager.ChannelListener {
+        // The framework killed our channel (Wi-Fi restarted, system
+        // reclaimed it). Re-initializing is the only recovery; the
+        // reconnect logic below re-forms the group.
+        onError("Wi-Fi Direct channel disconnected; re-initializing.")
+        if (running) {
+            reinitializeChannel()
+            scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+        }
+    }
+
+    /**
+     * Runtime permissions this transport needs on this device.
+     * NEARBY_WIFI_DEVICES (API 33+) covers Wi-Fi Direct discovery
+     * without location; below API 33 discovery needs
+     * ACCESS_FINE_LOCATION because peer results can reveal location.
+     * The UI must request these and receive the grant BEFORE calling
+     * [start]; [start] throws SecurityException if they are missing
+     * instead of failing silently mid-discovery.
+     */
+    fun requiredPermissions(): List<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    /**
+     * True when every permission in [requiredPermissions] is granted.
+     * Call this before [start] (the UI uses it to decide whether to
+     * show the runtime permission prompt).
+     */
+    fun hasRequiredPermissions(): Boolean =
+        requiredPermissions().all { permission ->
+            ContextCompat.checkSelfPermission(appContext, permission) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+    /**
+     * Starts peer discovery and group formation. Throws
+     * IllegalStateException (never fails silently) when Wi-Fi Direct
+     * is unavailable on this device, and SecurityException when a
+     * runtime permission is missing. Safe to call twice: the second
+     * call is a no-op.
+     *
+     * Group-owner election: the first phone to call createGroup
+     * becomes the group owner. On start this phone discovers peers
+     * for [DISCOVERY_WINDOW_MS]; if it finds a peer that already owns
+     * a group it joins that group instead of creating its own, so two
+     * phones meeting do not end up as two rival groups of one.
+     */
+    @SuppressLint("MissingPermission")
+    override fun start(onReceive: (ByteArray) -> Unit) {
+        if (running) return
+        this.onReceive = onReceive
+        val manager = this.manager
+            ?: throw IllegalStateException(
+                "Wi-Fi Direct is not available on this device; " +
+                    "WIFI_P2P_SERVICE returned null."
+            )
+        if (!hasRequiredPermissions()) {
+            throw SecurityException(
+                "Missing Wi-Fi Direct runtime permissions: " +
+                    requiredPermissions().joinToString() +
+                    ". Request them before starting the Wi-Fi Direct transport."
+            )
+        }
+        running = true
+        reconnectAttempts.set(0)
+        val thread = HandlerThread("rmp-wifi-direct").apply { start() }
+        workerThread = thread
+        worker = Handler(thread.looper)
+        channel = manager.initialize(appContext, Looper.getMainLooper(), channelListener)
+            ?: run {
+                running = false
+                throw IllegalStateException(
+                    "WifiP2pManager.initialize returned a null channel; " +
+                        "Wi-Fi Direct cannot start on this device."
+                )
+            }
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+        }
+        appContext.registerReceiver(receiver, filter)
+        discoverPeers()
+        // If no group-owning peer shows up inside the discovery
+        // window, create our own group and become the hub.
+        worker?.postDelayed(
+            {
+                if (running && !grouped && formingGroup.compareAndSet(false, true)) {
+                    createGroup()
+                }
+            },
+            DISCOVERY_WINDOW_MS,
+        )
+    }
+
+    /**
+     * Leaves the group, closes every socket, stops discovery and
+     * unregisters the receiver. Safe to call twice and safe to call
+     * when never started.
+     */
+    override fun stop() {
+        if (!running) return
+        running = false
+        grouped = false
+        isGroupOwner = false
+        groupOwnerAddress = null
+        formingGroup.set(false)
+        worker?.removeCallbacksAndMessages(null)
+        workerThread?.quitSafely()
+        workerThread = null
+        worker = null
+        closeAllSockets()
+        try {
+            appContext.unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+            // Receiver was never registered; ignore.
+        }
+        try {
+            channel?.let { manager?.removeGroup(it, null) }
+        } catch (_: Exception) {
+        }
+        channel = null
+        onReceive = null
+    }
+
+    /**
+     * Broadcasts [data] to all peers in range. Returns true when the
+     * frame was handed to at least one socket; false when it was
+     * refused (too large, no group yet, or every socket failed).
+     * "Handed to a socket" is not "delivered".
+     *
+     * Routing: as group owner, the frame is written to every connected
+     * client socket. As a client, the frame is written once to the
+     * group owner, which relays it to the other clients — the client
+     * never talks to peers directly, because in a Wi-Fi Direct group
+     * only the GO's address is routable.
+     */
+    override fun broadcast(data: ByteArray): Boolean {
+        if (!running || !grouped) return false
+        if (data.size > maxPayloadBytes) return false
+        return if (isGroupOwner) {
+            var sent = false
+            for ((key, socket) in clientSockets) {
+                if (writeFrame(socket, data)) {
+                    sent = true
+                } else {
+                    clientSockets.remove(key)
+                    closeQuietly(socket)
+                }
+            }
+            sent
+        } else {
+            val out = uplinkOut
+            val socket = uplinkSocket
+            if (out == null || socket == null || socket.isClosed) return false
+            if (!writeFrame(socket, data)) {
+                closeUplink()
+                scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                return false
+            }
+            true
+        }
+    }
+
+    // ---- Group formation -------------------------------------------------
+
+    @SuppressLint("MissingPermission")
+    private fun discoverPeers() {
+        val manager = this.manager ?: return
+        val channel = this.channel ?: return
+        if (!running) return
+        // Discovery is best-effort: a failed discoverPeers (busy
+        // radio, throttled by the system) is reported and retried by
+        // the reconnect timer instead of crashing start().
+        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                Log.i(TAG, "Wi-Fi Direct peer discovery started.")
+            }
+
+            override fun onFailure(reason: Int) {
+                // Reason 1 = P2P_UNSUPPORTED, 2 = BUSY, 0 = ERROR.
+                // BUSY is transient; the reconnect timer retries.
+                onError("Wi-Fi Direct peer discovery failed (reason $reason).")
+            }
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestPeers() {
+        val manager = this.manager ?: return
+        val channel = this.channel ?: return
+        if (!running) return
+        manager.requestPeers(channel, peerListListener)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun onPeersAvailable(peers: WifiP2pDeviceList) {
+        if (!running || grouped || formingGroup.get()) return
+        // Prefer joining an existing group over creating a rival one:
+        // a peer that is already a group owner (or is connected to
+        // one) is the fastest way into the mesh.
+        val groupOwner = peers.deviceList.firstOrNull { it.isGroupOwner }
+            ?: peers.deviceList.firstOrNull {
+                it.status == WifiP2pDevice.CONNECTED
+            }
+            ?: return
+        formingGroup.set(true)
+        connectTo(groupOwner)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createGroup() {
+        val manager = this.manager ?: return
+        val channel = this.channel ?: return
+        if (!running) return
+        manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                // Group creation is async: the connection broadcast
+                // confirms it and starts the relay server.
+                Log.i(TAG, "Wi-Fi Direct group creation requested.")
+            }
+
+            override fun onFailure(reason: Int) {
+                formingGroup.set(false)
+                // Reason 2 (BUSY) usually means a group already
+                // exists — for example another phone created one a
+                // moment ago. Re-discover and try to join it instead
+                // of creating a second group.
+                onError("Wi-Fi Direct group creation failed (reason $reason).")
+                if (running) {
+                    discoverPeers()
+                    scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                }
+            }
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectTo(device: WifiP2pDevice) {
+        val manager = this.manager ?: return
+        val channel = this.channel ?: return
+        if (!running) return
+        // groupOwnerIntent is 0-15: 0 means "I least want to be the
+        // group owner", 15 means "I most want to be". When joining an
+        // existing group the value is ignored (the GO is already
+        // decided), but 0 states the intent honestly.
+        // VERIFY IN ANDROID STUDIO: WifiP2pConfig field assignment
+        // (deviceAddress + groupOwnerIntent) is the pre-API-29 style;
+        // confirm it still works on API 34, or switch to
+        // WifiP2pConfig.Builder (API 29+) if the fields are ignored.
+        val config = WifiP2pConfig().apply {
+            deviceAddress = device.deviceAddress
+            groupOwnerIntent = 0
+        }
+        manager.connect(channel, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                Log.i(TAG, "Wi-Fi Direct connect requested to ${device.deviceAddress}.")
+            }
+
+            override fun onFailure(reason: Int) {
+                formingGroup.set(false)
+                onError("Wi-Fi Direct connect failed (reason $reason).")
+                if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+            }
+        })
+    }
+
+    private fun onConnectionInfo(info: WifiP2pInfo) {
+        if (!running) return
+        if (!info.groupFormed) {
+            // Group dropped (peer left, GO went away). Tear down the
+            // sockets and reconnect with backoff; see scheduleReconnect.
+            if (grouped) {
+                onError("Wi-Fi Direct group dropped; reconnecting.")
+                grouped = false
+                isGroupOwner = false
+                groupOwnerAddress = null
+                closeAllSockets()
+                scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+            }
+            formingGroup.set(false)
+            return
+        }
+        formingGroup.set(false)
+        reconnectAttempts.set(0)
+        grouped = true
+        isGroupOwner = info.isGroupOwner
+        groupOwnerAddress = if (info.isGroupOwner) null else info.groupOwnerAddress
+        if (info.isGroupOwner) {
+            startRelayServer()
+        } else {
+            val address = info.groupOwnerAddress
+            if (address != null) {
+                connectUplink(address)
+            } else {
+                onError("Joined a Wi-Fi Direct group but the group owner address is null.")
+            }
+        }
+    }
+
+    // ---- Reconnection ----------------------------------------------------
+
+    private fun scheduleReconnect(delayMs: Long) {
+        if (!running) return
+        val attempt = reconnectAttempts.incrementAndGet()
+        if (attempt > MAX_RECONNECT_ATTEMPTS) {
+            // Give up loudly instead of retrying forever in an empty
+            // field. The app (or user) restarts the transport when
+            // peers are expected again.
+            onError(
+                "Wi-Fi Direct gave up reconnecting after " +
+                    "$MAX_RECONNECT_ATTEMPTS attempts; restart the transport."
+            )
+            return
+        }
+        // Exponential backoff: 2s, 4s, 8s ... capped at 32s. Without
+        // backoff, two phones that both lost the group would hammer
+        // discoverPeers/createGroup in lockstep and never settle.
+        val delay = minOf(delayMs * (1L shl (attempt - 1)), RECONNECT_MAX_DELAY_MS)
+        worker?.postDelayed(
+            {
+                if (!running) return@postDelayed
+                formingGroup.set(false)
+                discoverPeers()
+                worker?.postDelayed(
+                    {
+                        if (running && !grouped &&
+                            formingGroup.compareAndSet(false, true)
+                        ) {
+                            createGroup()
+                        }
+                    },
+                    DISCOVERY_WINDOW_MS,
+                )
+            },
+            delay,
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun reinitializeChannel() {
+        val manager = this.manager ?: return
+        channel = manager.initialize(appContext, Looper.getMainLooper(), channelListener)
+    }
+
+    // ---- Sockets: relay server (group owner) ------------------------------
+
+    private fun startRelayServer() {
+        if (serverThread?.isAlive == true) return
+        val thread = Thread({
+            try {
+                val server = ServerSocket(PORT).apply { reuseAddress = true }
+                serverSocket = server
+                Log.i(TAG, "Wi-Fi Direct relay server listening on port $PORT.")
+                while (running && !server.isClosed) {
+                    val socket = server.accept()
+                    // One thread per client: a slow or dead client must
+                    // never block the relay for everyone else.
+                    Thread({ serveClient(socket) }, "rmp-wd-client").start()
+                }
+            } catch (e: IOException) {
+                if (running) onError("Wi-Fi Direct relay server died: ${e.message}")
+            }
+        }, "rmp-wd-server")
+        thread.isDaemon = true
+        thread.start()
+        serverThread = thread
+    }
+
+    private fun serveClient(socket: Socket) {
+        val key = socket.remoteSocketAddress?.toString() ?: socket.hashCode().toString()
+        clientSockets[key] = socket
+        try {
+            val input = DataInputStream(socket.getInputStream())
+            while (running && !socket.isClosed) {
+                val frame = readFrame(input) ?: break
+                // Deliver locally first, then relay to every OTHER
+                // client. The sender already has the frame, so it is
+                // excluded — otherwise it would receive its own frame
+                // back and the protocol layer would see a duplicate.
+                onReceive?.invoke(frame)
+                for ((otherKey, otherSocket) in clientSockets) {
+                    if (otherKey == key) continue
+                    if (!writeFrame(otherSocket, frame)) {
+                        clientSockets.remove(otherKey)
+                        closeQuietly(otherSocket)
+                    }
+                }
+            }
+        } catch (_: IOException) {
+            // Client went away; the finally block cleans up.
+        } finally {
+            clientSockets.remove(key)
+            closeQuietly(socket)
+        }
+    }
+
+    // ---- Sockets: uplink (client) -----------------------------------------
+
+    private fun connectUplink(address: InetAddress) {
+        val thread = Thread({
+            try {
+                val socket = Socket().apply {
+                    // 5s connect timeout: a GO that never answers
+                    // must not block this thread forever.
+                    connect(InetSocketAddress(address, PORT), CONNECT_TIMEOUT_MS)
+                }
+                uplinkSocket = socket
+                uplinkOut = DataOutputStream(socket.getOutputStream())
+                Log.i(TAG, "Wi-Fi Direct uplink connected to GO $address:$PORT.")
+                val input = DataInputStream(socket.getInputStream())
+                while (running && !socket.isClosed) {
+                    val frame = readFrame(input) ?: break
+                    onReceive?.invoke(frame)
+                }
+            } catch (e: IOException) {
+                if (running) {
+                    onError("Wi-Fi Direct uplink to GO failed: ${e.message}")
+                    scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                }
+            } finally {
+                closeUplink()
+            }
+        }, "rmp-wd-uplink")
+        thread.isDaemon = true
+        thread.start()
+    }
+
+    private fun closeUplink() {
+        try {
+            uplinkOut?.close()
+        } catch (_: IOException) {
+        }
+        uplinkOut = null
+        closeQuietly(uplinkSocket)
+        uplinkSocket = null
+    }
+
+    private fun closeAllSockets() {
+        closeUplink()
+        clientSockets.values.forEach { closeQuietly(it) }
+        clientSockets.clear()
+        try {
+            serverSocket?.close()
+        } catch (_: IOException) {
+        }
+        serverSocket = null
+        serverThread = null
+    }
+
+    private fun closeQuietly(socket: Socket?) {
+        try {
+            socket?.close()
+        } catch (_: IOException) {
+        }
+    }
+
+    // ---- Framing: 4-byte big-endian length + bytes -------------------------
+    //
+    // Same framing as the Python LoopbackTCP transport: DataInputStream
+    // / DataOutputStream are big-endian by contract, so readInt /
+    // writeInt produce exactly the ">I" prefix struct.pack uses.
+    // A length larger than maxPayloadBytes is a protocol violation
+    // (or a corrupt stream): the connection is dropped, never trusted.
+
+    @Throws(IOException::class)
+    private fun readFrame(input: DataInputStream): ByteArray? {
+        val length = try {
+            input.readInt()
+        } catch (_: IOException) {
+            return null // Stream ended; the caller closes the socket.
+        }
+        if (length < 0 || length > maxPayloadBytes) {
+            throw IOException("Invalid frame length $length; closing connection.")
+        }
+        val frame = ByteArray(length)
+        input.readFully(frame)
+        return frame
+    }
+
+    private fun writeFrame(socket: Socket, data: ByteArray): Boolean {
+        return try {
+            val out = DataOutputStream(socket.getOutputStream())
+            // One DataOutputStream per write is deliberate: the
+            // streams are not cached on the socket because a cached
+            // stream from a half-dead socket would hide failures.
+            out.writeInt(data.size)
+            out.write(data)
+            out.flush()
+            true
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    companion object {
+        private const val TAG = "RmpWifiDirect"
+
+        /** TCP port the group owner listens on (Wi-Fi Direct convention). */
+        const val PORT: Int = 8888
+
+        /** Connect timeout for the client uplink socket. */
+        const val CONNECT_TIMEOUT_MS: Int = 5_000
+
+        /** How long to discover peers before creating our own group. */
+        const val DISCOVERY_WINDOW_MS: Long = 8_000L
+
+        /** First reconnect delay; doubled on each attempt up to the cap. */
+        const val RECONNECT_INITIAL_DELAY_MS: Long = 2_000L
+
+        /** Maximum delay between reconnect attempts. */
+        const val RECONNECT_MAX_DELAY_MS: Long = 32_000L
+
+        /** Give up reconnecting after this many attempts (loudly). */
+        const val MAX_RECONNECT_ATTEMPTS: Int = 5
+    }
+}
