@@ -1,0 +1,299 @@
+package br.dev.scorpioncode.rmp
+
+import java.util.zip.CRC32
+
+// ---------------------------------------------------------------------------
+// RMP fragmentation with reassembly (see docs/SPEC.md, section 6.5).
+//
+// A fragment is a CBOR map of its own (keys 1-7): marker "RMP-FRAG",
+// packet_id (16 raw bytes), index, total, chunk (<=118 bytes), CRC32
+// of the chunk (zlib CRC32), destination node_id (32 raw bytes,
+// unicast only, omitted for broadcasts). The signature is checked on
+// the whole reassembled packet, never on fragments.
+// ---------------------------------------------------------------------------
+
+/** Marker that identifies a fragment (a packet has the int `2` here). */
+const val FRAGMENT_MARKER = "RMP-FRAG"
+
+/** Largest frame a fragment may occupy (the LoRa frame size, SPEC 6.3). */
+const val MAX_FRAGMENT_BYTES = 200
+
+/** Bytes of original packet carried per fragment. */
+const val FRAGMENT_PAYLOAD_BYTES = 118
+
+/** Hard cap on fragments per packet (128 x 118 = 15,104 bytes). */
+const val MAX_FRAGMENTS_PER_PACKET = 128
+
+/** Hard cap on the total size of one reassembled packet (bytes). */
+const val MAX_REASSEMBLED_BYTES = 1_000_000
+
+/** Default limits of the reassembler (see [FragmentReassembler]). */
+const val DEFAULT_MAX_CONCURRENT = 16
+const val DEFAULT_MAX_TOTAL_BYTES = 1_000_000
+const val DEFAULT_TIMEOUT_MS = 60_000L
+
+/** One fragment of a split encoded packet. */
+data class Fragment(
+    /** Hex (32 chars) of the original packet. */
+    val packetId: String,
+    /** 0-based position of this fragment. */
+    val index: Int,
+    /** Total number of fragments of the original packet. */
+    val total: Int,
+    /** This fragment's chunk of the original encoded packet. */
+    val data: ByteArray,
+    /** Hex node_id of the destination (v0.4); null for broadcasts. */
+    val destination: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Fragment) return false
+        return packetId == other.packetId && index == other.index &&
+            total == other.total && data.contentEquals(other.data) &&
+            destination == other.destination
+    }
+
+    override fun hashCode(): Int {
+        var result = packetId.hashCode()
+        result = 31 * result + index
+        result = 31 * result + total
+        result = 31 * result + data.contentHashCode()
+        result = 31 * result + (destination?.hashCode() ?: 0)
+        return result
+    }
+}
+
+private fun packetIdToBytes(packetId: String): ByteArray {
+    val raw = packetId.hexToBytes()
+    if (raw.size != 16) throw IllegalArgumentException("packet_id must be 16 bytes, got ${raw.size}")
+    return raw
+}
+
+/** CRC32 of `data`, as an unsigned 32-bit value (same as Python `zlib.crc32`). */
+fun crc32(data: ByteArray): Long {
+    val crc = CRC32()
+    crc.update(data)
+    return crc.value
+}
+
+/** Encode one fragment as CBOR bytes (fits in a LoRa frame). */
+fun encodeFragment(fragment: Fragment): ByteArray {
+    val entries = ArrayList<Pair<CborValue, CborValue>>()
+    entries.add(CborValue.IntVal(1) to CborValue.Text(FRAGMENT_MARKER))
+    entries.add(CborValue.IntVal(2) to CborValue.Bytes(packetIdToBytes(fragment.packetId)))
+    entries.add(CborValue.IntVal(3) to CborValue.IntVal(fragment.index.toLong()))
+    entries.add(CborValue.IntVal(4) to CborValue.IntVal(fragment.total.toLong()))
+    entries.add(CborValue.IntVal(5) to CborValue.Bytes(fragment.data))
+    entries.add(CborValue.IntVal(6) to CborValue.IntVal(crc32(fragment.data)))
+    val destination = fragment.destination
+    if (destination != null && destination != BROADCAST_DESTINATION) {
+        entries.add(CborValue.IntVal(7) to CborValue.Bytes(destination.hexToBytes()))
+    }
+    return Cbor.encode(CborValue.Map(entries))
+}
+
+/**
+ * Decode and validate one fragment (raises [IllegalArgumentException]
+ * if invalid): CBOR map with the "RMP-FRAG" marker, a 16-byte
+ * packet_id, `0 <= index < total`, `1 <= total` within the cap, a
+ * chunk no larger than the payload size, and a matching CRC32.
+ */
+fun decodeFragment(raw: ByteArray): Fragment {
+    val data = try {
+        Cbor.decode(raw)
+    } catch (e: Exception) {
+        throw IllegalArgumentException("fragment is not valid CBOR: ${e.message}", e)
+    }
+    if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(FRAGMENT_MARKER)) {
+        throw IllegalArgumentException("not a fragment")
+    }
+    try {
+        val packetIdRaw = (data.getInt(2) as? CborValue.Bytes)?.value
+            ?: throw IllegalArgumentException("fragment packet_id must be bytes")
+        val index = ((data.getInt(3) as? CborValue.IntVal)?.value
+            ?: throw IllegalArgumentException("missing index")).toInt()
+        val total = ((data.getInt(4) as? CborValue.IntVal)?.value
+            ?: throw IllegalArgumentException("missing total")).toInt()
+        val chunk = (data.getInt(5) as? CborValue.Bytes)?.value
+            ?: throw IllegalArgumentException("fragment data must be bytes")
+        val crc = (data.getInt(6) as? CborValue.IntVal)?.value
+            ?: throw IllegalArgumentException("missing CRC")
+        val destinationRaw = data.getInt(7) as? CborValue.Bytes
+        if (packetIdRaw.size != 16) throw IllegalArgumentException("fragment packet_id must be 16 raw bytes")
+        if (destinationRaw != null && destinationRaw.value.size != 32) {
+            throw IllegalArgumentException("fragment destination must be 32 raw bytes")
+        }
+        if (total < 1 || total > MAX_FRAGMENTS_PER_PACKET) {
+            throw IllegalArgumentException("fragment total out of range: $total")
+        }
+        if (index < 0 || index >= total) {
+            throw IllegalArgumentException("fragment index out of range: $index of $total")
+        }
+        if (chunk.size > FRAGMENT_PAYLOAD_BYTES) {
+            throw IllegalArgumentException("fragment chunk too large: ${chunk.size} bytes")
+        }
+        if (crc32(chunk) != crc) {
+            throw IllegalArgumentException("fragment CRC mismatch: chunk is corrupt")
+        }
+        return Fragment(
+            packetId = packetIdRaw.toHex(),
+            index = index,
+            total = total,
+            data = chunk,
+            destination = destinationRaw?.value?.toHex(),
+        )
+    } catch (e: IllegalArgumentException) {
+        throw e
+    } catch (e: Exception) {
+        throw IllegalArgumentException("invalid fragment: ${e.message}", e)
+    }
+}
+
+/** True if `raw` looks like a fragment (never raises). */
+fun isFragment(raw: ByteArray): Boolean {
+    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    return try {
+        val data = Cbor.decode(raw)
+        data is CborValue.Map && data.getInt(1) == CborValue.Text(FRAGMENT_MARKER)
+    } catch (e: Exception) {
+        false
+    }
+}
+
+// -- splitting --------------------------------------------------------------
+
+/** True if `data` does not fit in one frame of `maxBytes`. */
+fun needsFragmentation(data: ByteArray, maxBytes: Int = MAX_FRAGMENT_BYTES): Boolean =
+    data.size > maxBytes
+
+/**
+ * Split encoded packet `data` into fragments of at most `maxBytes`.
+ * Returns the fragments as encoded CBOR bytes, in order. The chunk
+ * size shrinks automatically if a fragment ever comes out too large.
+ */
+fun fragmentBytes(
+    data: ByteArray,
+    packetId: String,
+    maxBytes: Int = MAX_FRAGMENT_BYTES,
+    destination: String? = null,
+): List<ByteArray> {
+    require(data.isNotEmpty()) { "cannot fragment empty data" }
+    var chunkSize = FRAGMENT_PAYLOAD_BYTES
+    while (true) {
+        val chunks = ArrayList<ByteArray>()
+        var offset = 0
+        while (offset < data.size) {
+            val end = minOf(offset + chunkSize, data.size)
+            chunks.add(data.copyOfRange(offset, end))
+            offset = end
+        }
+        val total = chunks.size
+        if (total > MAX_FRAGMENTS_PER_PACKET) {
+            throw IllegalArgumentException(
+                "packet needs $total fragments, over the limit of $MAX_FRAGMENTS_PER_PACKET",
+            )
+        }
+        val encoded = chunks.mapIndexed { i, chunk ->
+            encodeFragment(Fragment(packetId, i, total, chunk, destination))
+        }
+        if (encoded.all { it.size <= maxBytes } || chunkSize <= 16) {
+            return encoded
+        }
+        chunkSize -= 16 // header grew (large index/total); retry smaller
+    }
+}
+
+// -- reassembly ---------------------------------------------------------------
+
+private class Partial(
+    val total: Int,
+    val receivedAt: Long, // monotonic clock (millis), first fragment
+) {
+    val chunks = HashMap<Int, ByteArray>()
+
+    fun bytesHeld(): Int = chunks.values.sumOf { it.size }
+    fun isComplete(): Boolean = chunks.size == total
+}
+
+/**
+ * Collects fragments and rebuilds the original encoded packet.
+ *
+ * Limits (all enforced — this is the DoS protection):
+ * - `maxConcurrent`: simultaneous incomplete reassemblies. When
+ *   full, fragments of a *new* packet are ignored.
+ * - `maxTotalBytes`: total bytes held across all incomplete
+ *   reassemblies. Fragments that would push the held bytes over the
+ *   budget are ignored.
+ * - `timeoutMs`: an incomplete reassembly older than this is
+ *   discarded (`expire` purges it; `add` purges lazily first).
+ *
+ * The clock is injectable (`clock` returns monotonic millis) so tests
+ * can move time forward without sleeping.
+ */
+class FragmentReassembler(
+    val maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
+    val maxTotalBytes: Int = DEFAULT_MAX_TOTAL_BYTES,
+    val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private val partials = LinkedHashMap<String, Partial>()
+
+    @Synchronized
+    fun add(raw: ByteArray): ByteArray? {
+        val fragment = try {
+            decodeFragment(raw)
+        } catch (e: IllegalArgumentException) {
+            return null // not a fragment, or corrupt: ignore
+        }
+        expireLocked()
+        var partial = partials[fragment.packetId]
+        if (partial == null) {
+            if (partials.size >= maxConcurrent) return null
+            partial = Partial(fragment.total, clock())
+            partials[fragment.packetId] = partial
+        }
+        if (fragment.total != partial.total) return null // conflicting fragment count: ignore
+        if (fragment.index in partial.chunks) return null // duplicate fragment: harmless, ignore
+        if (bytesHeldLocked() + fragment.data.size > maxTotalBytes) return null
+        partial.chunks[fragment.index] = fragment.data
+        if (!partial.isComplete()) return null
+        partials.remove(fragment.packetId)
+        val out = ByteArray(partial.chunks.values.sumOf { it.size })
+        var offset = 0
+        for (i in 0 until partial.total) {
+            val chunk = partial.chunks[i]!!
+            chunk.copyInto(out, offset)
+            offset += chunk.size
+        }
+        return out
+    }
+
+    /** Discard incomplete reassemblies older than the timeout. Returns how many were discarded. */
+    @Synchronized
+    fun expire(now: Long? = null): Int = expireLocked(now)
+
+    private fun expireLocked(now: Long? = null): Int {
+        val current = now ?: clock()
+        val expired = partials.filter { current - it.value.receivedAt > timeoutMs }.keys.toList()
+        for (packetId in expired) partials.remove(packetId)
+        return expired.size
+    }
+
+    /** How many incomplete reassemblies are held right now. */
+    @Synchronized
+    fun pendingCount(): Int = partials.size
+
+    /**
+     * What has arrived for one packet: `(total, {indices})`. Used by
+     * the ACK sender: the destination reports exactly which fragments
+     * it holds. Returns null when nothing has arrived for this packet
+     * (or it already completed).
+     */
+    @Synchronized
+    fun snapshot(packetId: String): Pair<Int, Set<Int>>? {
+        val partial = partials[packetId] ?: return null
+        return partial.total to partial.chunks.keys.toSet()
+    }
+
+    private fun bytesHeldLocked(): Int = partials.values.sumOf { it.bytesHeld() }
+}

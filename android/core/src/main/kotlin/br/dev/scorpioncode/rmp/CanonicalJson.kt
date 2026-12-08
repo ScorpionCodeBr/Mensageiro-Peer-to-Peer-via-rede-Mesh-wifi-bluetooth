@@ -1,0 +1,357 @@
+package br.dev.scorpioncode.rmp
+
+// ---------------------------------------------------------------------------
+// Canonical JSON: exactly what Python produces with
+// `json.dumps(fields, sort_keys=True, separators=(",", ":"))`
+// (ensure_ascii=True, the default). Packet signatures are computed over
+// these bytes, so any difference breaks cross-language verification.
+// ---------------------------------------------------------------------------
+
+/** The JSON value model used by packets and test vectors. */
+typealias JsonValue = Any?
+
+object CanonicalJson {
+
+    /**
+     * Canonical JSON: keys sorted (by Unicode code point), compact
+     * separators (`,` and `:`), no spaces, non-ASCII escaped as
+     * `\uXXXX` (with surrogate pairs above U+FFFF).
+     *
+     * Values: null, Boolean, Long/Int, Double/Float (Python repr),
+     * String, Map<String, *> (keys sorted), List<*>.
+     */
+    fun dumps(value: JsonValue): String {
+        val out = StringBuilder()
+        writeValue(out, value, compact = true)
+        return out.toString()
+    }
+
+    /**
+     * Plain JSON like Python's default `json.dumps(obj, sort_keys=True)`:
+     * sorted keys, separators (", ", ": ") — with spaces. That is the
+     * JSON v1 packet wire encoding (`Packet.to_bytes` in Python).
+     */
+    fun dumpsSpaced(value: JsonValue): String {
+        val out = StringBuilder()
+        writeValue(out, value, compact = false)
+        return out.toString()
+    }
+
+    private fun writeValue(out: StringBuilder, value: JsonValue, compact: Boolean) {
+        when (value) {
+            null -> out.append("null")
+            is Boolean -> out.append(if (value) "true" else "false")
+            is Long -> out.append(value.toString())
+            is Int -> out.append(value.toString())
+            is Double -> out.append(pythonFloatRepr(value))
+            is Float -> out.append(pythonFloatRepr(value.toDouble()))
+            is String -> writeString(out, value)
+            is ByteArray -> throw IllegalArgumentException("raw bytes have no JSON form")
+            is Map<*, *> -> {
+                @Suppress("UNCHECKED_CAST")
+                val map = value as Map<String, JsonValue>
+                val keys = map.keys.sortedWith(::compareCodePoints)
+                out.append('{')
+                keys.forEachIndexed { i, key ->
+                    if (i > 0) out.append(if (compact) "," else ", ")
+                    writeString(out, key)
+                    out.append(if (compact) ":" else ": ")
+                    writeValue(out, map[key], compact)
+                }
+                out.append('}')
+            }
+            is List<*> -> {
+                out.append('[')
+                value.forEachIndexed { i, item ->
+                    if (i > 0) out.append(if (compact) "," else ", ")
+                    writeValue(out, item, compact)
+                }
+                out.append(']')
+            }
+            else -> throw IllegalArgumentException("unsupported JSON value: ${value::class}")
+        }
+    }
+
+    /** Escape a string exactly like Python's `json.dumps(..., ensure_ascii=True)`. */
+    fun writeString(out: StringBuilder, value: String) {
+        out.append('"')
+        var i = 0
+        while (i < value.length) {
+            val cp = value.codePointAt(i)
+            i += Character.charCount(cp)
+            when (cp) {
+                '"'.code -> out.append("\\\"")
+                '\\'.code -> out.append("\\\\")
+                '\n'.code -> out.append("\\n")
+                '\r'.code -> out.append("\\r")
+                '\t'.code -> out.append("\\t")
+                0x08 -> out.append("\\b")
+                0x0C -> out.append("\\f")
+                else -> {
+                    if (cp < 0x20 || cp >= 0x7F) {
+                        if (cp > 0xFFFF) {
+                            // Surrogate pair, each half as \uXXXX.
+                            val high = Character.highSurrogate(cp)
+                            val low = Character.lowSurrogate(cp)
+                            out.append("\\u").append(high.code.toString(16).padStart(4, '0'))
+                            out.append("\\u").append(low.code.toString(16).padStart(4, '0'))
+                        } else {
+                            out.append("\\u").append(cp.toString(16).padStart(4, '0'))
+                        }
+                    } else {
+                        out.appendCodePoint(cp)
+                    }
+                }
+            }
+        }
+        out.append('"')
+    }
+
+    /**
+     * Python `repr(float)`: the shortest decimal that round-trips,
+     * fixed notation when -4 <= exponent < 16, scientific otherwise,
+     * with a two-digit exponent and no ".0" in the mantissa of the
+     * scientific form (`1e+16`, `1.5e-05`, `1000000000000000.0`).
+     *
+     * The shortest digits are found the way CPython's dtoa does it:
+     * round the exact binary value to 1, 2, 3, ... significant digits
+     * until the result parses back to the same double. Java's
+     * `Double.toString` is NOT used for the digits: it disagrees with
+     * CPython in corners (e.g. the smallest subnormal is "4.9E-324"
+     * in Java but "5e-324" in Python).
+     */
+    fun pythonFloatRepr(value: Double): String {
+        if (value.isNaN()) return "NaN"
+        if (value.isInfinite()) return if (value > 0) "Infinity" else "-Infinity"
+        if (value == 0.0) {
+            return if (java.lang.Double.doubleToRawLongBits(value) < 0) "-0.0" else "0.0"
+        }
+        val negative = value < 0.0
+        val absValue = kotlin.math.abs(value)
+        // Shortest digits that round-trip: try 1..17 significant digits.
+        var digits = ""
+        var e = 0
+        val exact = java.math.BigDecimal(absValue)
+        for (precision in 1..17) {
+            val rounded = exact.round(
+                java.math.MathContext(precision, java.math.RoundingMode.HALF_EVEN),
+            ).stripTrailingZeros()
+            if (java.lang.Double.parseDouble(rounded.toPlainString()) == absValue) {
+                digits = rounded.unscaledValue().toString()
+                // value = digits * 10^(-scale); e is the exponent in
+                // value = digits[0].digits[1:] * 10^e.
+                e = (digits.length - 1) - rounded.scale()
+                break
+            }
+        }
+        require(digits.isNotEmpty()) { "no shortest repr found for $value" }
+        val body = if (e in -4..15) {
+            // Fixed notation.
+            when {
+                e >= digits.length - 1 -> {
+                    digits + "0".repeat(e - digits.length + 1) + ".0"
+                }
+                e >= 0 -> {
+                    digits.substring(0, e + 1) + "." + digits.substring(e + 1)
+                }
+                else -> "0." + "0".repeat(-e - 1) + digits
+            }
+        } else {
+            // Scientific notation: mantissa without ".0", two-digit exponent.
+            val mant = if (digits.length > 1) digits[0] + "." + digits.substring(1) else digits
+            val sign = if (e >= 0) "+" else "-"
+            val expDigits = kotlin.math.abs(e).toString().padStart(2, '0')
+            "$mant" + "e" + sign + expDigits
+        }
+        return if (negative) "-$body" else body
+    }
+}
+
+/** Compare two strings by Unicode code point (like Python's string sort). */
+fun compareCodePoints(a: String, b: String): Int {
+    val ac = a.codePoints().toArray()
+    val bc = b.codePoints().toArray()
+    val n = minOf(ac.size, bc.size)
+    for (i in 0 until n) {
+        val d = ac[i] - bc[i]
+        if (d != 0) return d
+    }
+    return ac.size - bc.size
+}
+
+// ---------------------------------------------------------------------------
+// Minimal JSON parser (for JSON v1 packets and test vectors).
+// ---------------------------------------------------------------------------
+
+/**
+ * A small JSON parser: objects (keys in wire order), arrays, strings
+ * (with `\uXXXX` escapes and surrogate pairs), numbers (integer form
+ * -> Long, otherwise -> Double), true/false/null. Throws
+ * [IllegalArgumentException] on malformed input.
+ */
+object JsonParser {
+    fun parse(text: String): JsonValue {
+        val parser = Parser(text)
+        val value = parser.parseValue()
+        parser.skipWhitespace()
+        if (parser.pos != text.length) {
+            throw IllegalArgumentException("trailing characters after JSON value")
+        }
+        return value
+    }
+
+    private class Parser(val text: String) {
+        var pos = 0
+
+        fun skipWhitespace() {
+            while (pos < text.length && text[pos] in " \t\n\r") pos++
+        }
+
+        fun parseValue(): JsonValue {
+            skipWhitespace()
+            if (pos >= text.length) throw IllegalArgumentException("unexpected end of JSON input")
+            return when (val c = text[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> parseLiteral("true", true)
+                'f' -> parseLiteral("false", false)
+                'n' -> parseLiteral("null", null)
+                '-', in '0'..'9' -> parseNumber()
+                else -> throw IllegalArgumentException("unexpected character '$c' at $pos")
+            }
+        }
+
+        private fun parseLiteral(word: String, value: JsonValue): JsonValue {
+            if (!text.startsWith(word, pos)) throw IllegalArgumentException("invalid literal at $pos")
+            pos += word.length
+            return value
+        }
+
+        private fun parseObject(): LinkedHashMap<String, JsonValue> {
+            pos++ // '{'
+            val map = LinkedHashMap<String, JsonValue>()
+            skipWhitespace()
+            if (pos < text.length && text[pos] == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                skipWhitespace()
+                if (pos >= text.length || text[pos] != ':') {
+                    throw IllegalArgumentException("expected ':' in object at $pos")
+                }
+                pos++
+                val value = parseValue()
+                map[key] = value
+                skipWhitespace()
+                when {
+                    pos < text.length && text[pos] == ',' -> pos++
+                    pos < text.length && text[pos] == '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> throw IllegalArgumentException("expected ',' or '}' in object at $pos")
+                }
+            }
+        }
+
+        private fun parseArray(): List<JsonValue> {
+            pos++ // '['
+            val list = ArrayList<JsonValue>()
+            skipWhitespace()
+            if (pos < text.length && text[pos] == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(parseValue())
+                skipWhitespace()
+                when {
+                    pos < text.length && text[pos] == ',' -> pos++
+                    pos < text.length && text[pos] == ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> throw IllegalArgumentException("expected ',' or ']' in array at $pos")
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            if (pos >= text.length || text[pos] != '"') {
+                throw IllegalArgumentException("expected string at $pos")
+            }
+            pos++
+            val out = StringBuilder()
+            while (pos < text.length) {
+                val c = text[pos++]
+                when (c) {
+                    '"' -> return out.toString()
+                    '\\' -> {
+                        if (pos >= text.length) break
+                        when (val esc = text[pos++]) {
+                            '"' -> out.append('"')
+                            '\\' -> out.append('\\')
+                            '/' -> out.append('/')
+                            'b' -> out.append('\b')
+                            'f' -> out.append('\u000C')
+                            'n' -> out.append('\n')
+                            'r' -> out.append('\r')
+                            't' -> out.append('\t')
+                            'u' -> {
+                                val cp = readHex4()
+                                if (Character.isHighSurrogate(cp.toChar()) &&
+                                    pos + 1 < text.length && text[pos] == '\\' && text[pos + 1] == 'u'
+                                ) {
+                                    pos += 2
+                                    val low = readHex4()
+                                    out.appendCodePoint(Character.toCodePoint(cp.toChar(), low.toChar()))
+                                } else {
+                                    out.append(cp.toChar())
+                                }
+                            }
+                            else -> throw IllegalArgumentException("invalid escape '\\$esc' at ${pos - 1}")
+                        }
+                    }
+                    else -> out.append(c)
+                }
+            }
+            throw IllegalArgumentException("unterminated string")
+        }
+
+        private fun readHex4(): Int {
+            if (pos + 4 > text.length) throw IllegalArgumentException("bad \\u escape")
+            val hex = text.substring(pos, pos + 4)
+            pos += 4
+            return hex.toIntOrNull(16)
+                ?: throw IllegalArgumentException("bad \\u escape: $hex")
+        }
+
+        private fun parseNumber(): JsonValue {
+            val start = pos
+            if (pos < text.length && text[pos] == '-') pos++
+            while (pos < text.length && text[pos] in '0'..'9') pos++
+            var isFloat = false
+            if (pos < text.length && text[pos] == '.') {
+                isFloat = true
+                pos++
+                while (pos < text.length && text[pos] in '0'..'9') pos++
+            }
+            if (pos < text.length && (text[pos] == 'e' || text[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < text.length && (text[pos] == '+' || text[pos] == '-')) pos++
+                while (pos < text.length && text[pos] in '0'..'9') pos++
+            }
+            val raw = text.substring(start, pos)
+            if (!isFloat) {
+                raw.toLongOrNull()?.let { return it }
+            }
+            return raw.toDoubleOrNull()
+                ?: throw IllegalArgumentException("invalid number: $raw")
+        }
+    }
+}

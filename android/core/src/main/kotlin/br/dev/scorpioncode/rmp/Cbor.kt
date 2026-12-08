@@ -1,0 +1,337 @@
+package br.dev.scorpioncode.rmp
+
+import java.io.ByteArrayOutputStream
+import kotlin.math.pow
+
+// ---------------------------------------------------------------------------
+// Byte helpers shared by the wire modules.
+// ---------------------------------------------------------------------------
+
+/** Lowercase hex of these bytes (like Python `bytes.hex()`). */
+fun ByteArray.toHex(): String {
+    val hex = CharArray(size * 2)
+    val digits = "0123456789abcdef"
+    for (i in indices) {
+        val b = this[i].toInt() and 0xFF
+        hex[i * 2] = digits[b ushr 4]
+        hex[i * 2 + 1] = digits[b and 0x0F]
+    }
+    return hex.concatToString()
+}
+
+/** Inverse of [ByteArray.toHex]: even-length hex string to raw bytes. */
+fun String.hexToBytes(): ByteArray {
+    require(length % 2 == 0) { "hex string must have even length" }
+    return ByteArray(length / 2) { i ->
+        ((Character.digit(this[i * 2], 16) shl 4) + Character.digit(this[i * 2 + 1], 16)).toByte()
+    }
+}
+
+/** Unsigned lexicographic comparison of two byte arrays. */
+internal fun compareBytesUnsigned(a: ByteArray, b: ByteArray): Int {
+    val n = minOf(a.size, b.size)
+    for (i in 0 until n) {
+        val d = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
+        if (d != 0) return d
+    }
+    return a.size - b.size
+}
+
+// ---------------------------------------------------------------------------
+// CBOR value model
+// ---------------------------------------------------------------------------
+
+/**
+ * A decoded CBOR value. Maps keep their entries in wire order, so a
+ * decoded packet re-encodes to the exact same bytes.
+ */
+sealed interface CborValue {
+    data object Null : CborValue
+    data class Bool(val value: Boolean) : CborValue
+    data class IntVal(val value: Long) : CborValue
+    data class FloatVal(val value: Double) : CborValue
+    data class Bytes(val value: ByteArray) : CborValue {
+        override fun equals(other: Any?): Boolean =
+            other is Bytes && value.contentEquals(other.value)
+
+        override fun hashCode(): Int = value.contentHashCode()
+        override fun toString(): String = "Bytes(${value.toHex()})"
+    }
+
+    data class Text(val value: String) : CborValue
+    data class Array(val items: List<CborValue>) : CborValue
+    data class Map(val entries: List<Pair<CborValue, CborValue>>) : CborValue {
+        /** Look up an entry by its key (int keys are compared by value). */
+        fun get(key: CborValue): CborValue? =
+            entries.firstOrNull { it.first == key }?.second
+
+        fun getInt(key: Long): CborValue? = get(IntVal(key))
+    }
+}
+
+/** Convenience: build a [CborValue.Map] from ordered key/value pairs. */
+fun cborMapOf(vararg entries: Pair<CborValue, CborValue>): CborValue.Map =
+    CborValue.Map(entries.toList())
+
+// ---------------------------------------------------------------------------
+// Encoder
+// ---------------------------------------------------------------------------
+
+/**
+ * Minimal CBOR encoder, matching what Python `cbor2.dumps` produces:
+ *
+ * - integers in their shortest form;
+ * - floats as float64 in normal mode (that is what `cbor2.dumps`
+ *   does), and in the shortest exact form in canonical mode
+ *   (float16, then float32, then float64 — what `cbor2.dumps(...,
+ *   canonical=True)` does);
+ * - maps in the given entry order in normal mode, and sorted in
+ *   canonical order (shortest encoded key first, then bytewise) in
+ *   canonical mode (RFC 7049 section 3.9).
+ */
+object Cbor {
+    fun encode(value: CborValue, canonical: Boolean = false): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeValue(out, value, canonical)
+        return out.toByteArray()
+    }
+
+    private fun writeHead(out: ByteArrayOutputStream, major: Int, value: Long) {
+        val mt = major shl 5
+        when {
+            value < 24 -> out.write(mt or value.toInt())
+            value <= 0xFF -> {
+                out.write(mt or 24)
+                out.write(value.toInt())
+            }
+            value <= 0xFFFF -> {
+                out.write(mt or 25)
+                out.write((value ushr 8).toInt())
+                out.write(value.toInt())
+            }
+            value <= 0xFFFFFFFFL -> {
+                out.write(mt or 26)
+                for (shift in 24 downTo 0 step 8) out.write((value ushr shift).toInt())
+            }
+            else -> {
+                out.write(mt or 27)
+                for (shift in 56 downTo 0 step 8) out.write((value ushr shift).toInt())
+            }
+        }
+    }
+
+    private fun writeValue(out: ByteArrayOutputStream, value: CborValue, canonical: Boolean) {
+        when (value) {
+            CborValue.Null -> out.write(0xF6)
+            is CborValue.Bool -> out.write(if (value.value) 0xF5 else 0xF4)
+            is CborValue.IntVal -> {
+                val v = value.value
+                if (v >= 0) writeHead(out, 0, v) else writeHead(out, 1, -1 - v)
+            }
+            is CborValue.FloatVal -> writeFloat(out, value.value, canonical)
+            is CborValue.Bytes -> {
+                writeHead(out, 2, value.value.size.toLong())
+                out.write(value.value)
+            }
+            is CborValue.Text -> {
+                val bytes = value.value.toByteArray(Charsets.UTF_8)
+                writeHead(out, 3, bytes.size.toLong())
+                out.write(bytes)
+            }
+            is CborValue.Array -> {
+                writeHead(out, 4, value.items.size.toLong())
+                for (item in value.items) writeValue(out, item, canonical)
+            }
+            is CborValue.Map -> {
+                val entries = if (canonical) {
+                    value.entries.sortedWith(Comparator { a, b ->
+                        val ka = encode(a.first, canonical = true)
+                        val kb = encode(b.first, canonical = true)
+                        val byLength = ka.size - kb.size
+                        if (byLength != 0) byLength else compareBytesUnsigned(ka, kb)
+                    })
+                } else {
+                    value.entries
+                }
+                writeHead(out, 5, entries.size.toLong())
+                for ((k, v) in entries) {
+                    writeValue(out, k, canonical)
+                    writeValue(out, v, canonical)
+                }
+            }
+        }
+    }
+
+    private fun writeFloat(out: ByteArrayOutputStream, value: Double, canonical: Boolean) {
+        if (canonical) {
+            // Shortest exact form, like cbor2 canonical mode.
+            val half = doubleToHalfBits(value)
+            if (half != null && halfToDouble(half) == value) {
+                out.write(0xF9)
+                out.write(half ushr 8)
+                out.write(half)
+                return
+            }
+            val f = value.toFloat()
+            if (f.toDouble() == value) {
+                out.write(0xFA)
+                val bits = java.lang.Float.floatToIntBits(f)
+                for (shift in 24 downTo 0 step 8) out.write(bits ushr shift)
+                return
+            }
+        }
+        out.write(0xFB)
+        val bits = java.lang.Double.doubleToLongBits(value)
+        for (shift in 56 downTo 0 step 8) out.write((bits ushr shift).toInt())
+    }
+
+    // -- float16 ---------------------------------------------------------
+
+    /** Exact half-precision bits for `value`, or null when not exactly representable. */
+    fun doubleToHalfBits(value: Double): Int? {
+        if (value.isNaN()) return 0x7E00
+        if (value.isInfinite()) return if (value > 0) 0x7C00 else 0xFC00
+        if (value == 0.0) return if (value < 0.0 || (1.0 / value) == Double.NEGATIVE_INFINITY) 0x8000 else 0x0000
+        val bits = java.lang.Double.doubleToLongBits(value)
+        val sign = ((bits ushr 63) and 1).toInt()
+        var exp = (((bits ushr 52) and 0x7FF).toInt()) - 1023
+        var mant = bits and 0xFFFFFFFFFFFFFL
+        if (exp > 15) return null // overflows half range
+        if (exp < -24) return null // underflows to zero
+        if (exp >= -14) {
+            // Normal half: the 10-bit mantissa is the TOP 10 bits of
+            // the double's 52-bit mantissa; exact only when the low
+            // 42 bits are all zero.
+            if (mant and 0x3FFFFFFFFFFL != 0L) return null
+            val halfExp = exp + 15
+            val halfMant = (mant ushr 42).toInt() and 0x3FF
+            return (sign shl 15) or (halfExp shl 10) or halfMant
+        }
+        // Subnormal half: value = m * 2^-24 with m < 1024. The double
+        // is (2^52 + mant) * 2^(exp-52), so m = fullMant >> (28-exp);
+        // exact only when the dropped bits are all zero.
+        val shiftAmount = 28 - exp // 43..52
+        val fullMant = mant or (1L shl 52)
+        val droppedMask = (1L shl shiftAmount) - 1
+        if (fullMant and droppedMask != 0L) return null
+        val halfMant = (fullMant ushr shiftAmount).toInt()
+        return (sign shl 15) or halfMant
+    }
+
+    /** Half-precision bits back to a Double. */
+    fun halfToDouble(bits: Int): Double {
+        val sign = if (bits and 0x8000 != 0) -1.0 else 1.0
+        val exp = (bits ushr 10) and 0x1F
+        val frac = bits and 0x3FF
+        return when (exp) {
+            0 -> sign * frac * 2.0.pow(-24)
+            31 -> if (frac == 0) sign * Double.POSITIVE_INFINITY else Double.NaN
+            else -> sign * (1.0 + frac / 1024.0) * 2.0.pow(exp - 15)
+        }
+    }
+
+    // -- decoder ---------------------------------------------------------
+
+    fun decode(raw: ByteArray): CborValue {
+        val reader = Reader(raw)
+        val value = reader.readValue()
+        if (reader.pos != raw.size) {
+            throw IllegalArgumentException("trailing bytes after CBOR value")
+        }
+        return value
+    }
+
+    private class Reader(val bytes: ByteArray) {
+        var pos = 0
+
+        private fun readByte(): Int {
+            if (pos >= bytes.size) throw IllegalArgumentException("unexpected end of CBOR data")
+            return bytes[pos++].toInt() and 0xFF
+        }
+
+        private fun readBytes(n: Int): ByteArray {
+            if (pos + n > bytes.size) throw IllegalArgumentException("unexpected end of CBOR data")
+            return bytes.copyOfRange(pos, pos + n).also { pos += n }
+        }
+
+        private fun readLength(additional: Int): Long {
+            return when {
+                additional < 24 -> additional.toLong()
+                additional == 24 -> readByte().toLong()
+                additional == 25 -> {
+                    val b = readBytes(2)
+                    ((b[0].toInt() and 0xFF) shl 8 or (b[1].toInt() and 0xFF)).toLong()
+                }
+                additional == 26 -> {
+                    val b = readBytes(4)
+                    var v = 0L
+                    for (x in b) v = (v shl 8) or (x.toInt() and 0xFF).toLong()
+                    v
+                }
+                additional == 27 -> {
+                    val b = readBytes(8)
+                    var v = 0L
+                    for (x in b) v = (v shl 8) or (x.toInt() and 0xFF).toLong()
+                    if (v < 0) throw IllegalArgumentException("CBOR integer overflows Long")
+                    v
+                }
+                else -> throw IllegalArgumentException("indefinite-length CBOR is not supported")
+            }
+        }
+
+        fun readValue(): CborValue {
+            val initial = readByte()
+            val major = initial ushr 5
+            val additional = initial and 0x1F
+            return when (major) {
+                0 -> CborValue.IntVal(readLength(additional))
+                1 -> {
+                    val n = readLength(additional)
+                    CborValue.IntVal(-1 - n)
+                }
+                2 -> CborValue.Bytes(readBytes(readLength(additional).toInt()))
+                3 -> CborValue.Text(readBytes(readLength(additional).toInt()).toString(Charsets.UTF_8))
+                4 -> {
+                    val n = readLength(additional).toInt()
+                    CborValue.Array(List(n) { readValue() })
+                }
+                5 -> {
+                    val n = readLength(additional).toInt()
+                    val entries = ArrayList<Pair<CborValue, CborValue>>(n)
+                    repeat(n) {
+                        val k = readValue()
+                        val v = readValue()
+                        entries.add(k to v)
+                    }
+                    CborValue.Map(entries)
+                }
+                6 -> readValue() // tag: ignore the tag, decode the item
+                7 -> when (additional) {
+                    20 -> CborValue.Bool(false)
+                    21 -> CborValue.Bool(true)
+                    22 -> CborValue.Null
+                    23 -> CborValue.Null // undefined: treated as null
+                    25 -> {
+                        val b = readBytes(2)
+                        val bits = (b[0].toInt() and 0xFF shl 8) or (b[1].toInt() and 0xFF)
+                        CborValue.FloatVal(halfToDouble(bits))
+                    }
+                    26 -> {
+                        val b = readBytes(4)
+                        var bits = 0
+                        for (x in b) bits = (bits shl 8) or (x.toInt() and 0xFF)
+                        CborValue.FloatVal(java.lang.Float.intBitsToFloat(bits).toDouble())
+                    }
+                    27 -> {
+                        val b = readBytes(8)
+                        var bits = 0L
+                        for (x in b) bits = (bits shl 8) or (x.toInt() and 0xFF).toLong()
+                        CborValue.FloatVal(java.lang.Double.longBitsToDouble(bits))
+                    }
+                    else -> throw IllegalArgumentException("unsupported CBOR simple value: $additional")
+                }
+                else -> throw IllegalArgumentException("invalid CBOR major type: $major")
+            }
+        }
+    }
+}

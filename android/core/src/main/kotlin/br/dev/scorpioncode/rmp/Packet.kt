@@ -1,0 +1,503 @@
+package br.dev.scorpioncode.rmp
+
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Base64
+import java.util.UUID
+
+// ---------------------------------------------------------------------------
+// RMP packet format (see docs/SPEC.md, section 2).
+//
+// A packet is the same logical object in two encodings: JSON (v1, the
+// original) and CBOR (v2, about half the size, fits a 200-byte LoRa
+// frame). The Ed25519 signature covers the semantic content only —
+// type, ids, origin, destination, timestamp, payload — as canonical
+// JSON, so the same signature verifies in both encodings and a relay
+// can transcode without the sender's private key. TTL and version are
+// NOT signed (the TTL must change at every hop).
+// ---------------------------------------------------------------------------
+
+const val PROTOCOL_VERSION = 1
+const val CBOR_VERSION = 2
+const val DEFAULT_TTL = 5
+const val BROADCAST_DESTINATION = "*"
+
+enum class PacketType(val code: Int, val wireName: String) {
+    TEXT(0, "TEXT"),
+    LOCATION(1, "LOCATION"),
+    SOS(2, "SOS"),
+    BROADCAST(3, "BROADCAST"),
+    PAYMENT_INTENT(4, "PAYMENT_INTENT"),
+    ACK(5, "ACK");
+
+    companion object {
+        fun fromWireName(name: String): PacketType =
+            entries.firstOrNull { it.wireName == name }
+                ?: throw IllegalArgumentException("unknown packet type: $name")
+
+        fun fromCode(code: Int): PacketType =
+            entries.firstOrNull { it.code == code }
+                ?: throw IllegalArgumentException("unknown packet type code: $code")
+    }
+}
+
+fun ByteArray.toBase64(): String = Base64.getEncoder().encodeToString(this)
+fun String.base64ToBytes(): ByteArray = Base64.getDecoder().decode(this)
+
+/** ISO 8601 timestamp in UTC, with microsecond precision, like Python's `datetime.now(timezone.utc).isoformat()`. */
+fun nowTimestamp(): String {
+    val now = Instant.now()
+    val micros = now.epochSecond * 1_000_000L + now.nano / 1000
+    return microsToTimestamp(micros)
+}
+
+/** ISO 8601 timestamp -> integer microseconds since the Unix epoch. */
+fun timestampToMicros(isoTimestamp: String): Long {
+    val parsed = OffsetDateTime.parse(isoTimestamp)
+    return parsed.toEpochSecond() * 1_000_000L + parsed.nano / 1000
+}
+
+/** Integer microseconds since the Unix epoch -> ISO 8601 timestamp. */
+fun microsToTimestamp(micros: Long): String {
+    val seconds = Math.floorDiv(micros, 1_000_000L)
+    val microsPart = Math.floorMod(micros, 1_000_000L)
+    val dateTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(seconds, microsPart * 1000), ZoneOffset.UTC)
+    val base = dateTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"))
+    return if (microsPart == 0L) "$base+00:00" else base + "." + microsPart.toString().padStart(6, '0') + "+00:00"
+}
+
+/**
+ * An RMP packet. Treat as immutable in practice: to relay, create a
+ * copy with a smaller TTL ([forwarded]), never edit the received packet.
+ */
+class RmpPacket(
+    val type: PacketType,
+    val origin: String,
+    val originPubkey: ByteArray,
+    val destination: String,
+    val payload: Map<String, JsonValue>,
+    val ttl: Int = DEFAULT_TTL,
+    val packetId: String = UUID.randomUUID().toString().replace("-", ""),
+    val timestamp: String = nowTimestamp(),
+    val signature: ByteArray? = null,
+) {
+    // -- construction ------------------------------------------------------
+
+    /** All fields that go into the signature (everything except it and the TTL). */
+    fun fieldsForSigning(): Map<String, JsonValue> {
+        val fields = LinkedHashMap<String, JsonValue>()
+        fields["type"] = type.wireName
+        fields["packet_id"] = packetId
+        fields["origin"] = origin
+        fields["origin_pubkey"] = originPubkey.toBase64()
+        fields["destination"] = destination
+        fields["timestamp"] = timestamp
+        fields["payload"] = payload
+        return fields
+    }
+
+    /** The exact bytes the signature covers: canonical JSON of [fieldsForSigning]. */
+    fun canonicalSigningBytes(): ByteArray =
+        CanonicalJson.dumps(fieldsForSigning()).toByteArray(Charsets.UTF_8)
+
+    /** Sign the packet with `signFn` and return a signed copy. */
+    fun sign(signFn: (ByteArray) -> ByteArray): RmpPacket =
+        copy(signature = signFn(canonicalSigningBytes()))
+
+    /** True when the signature is present and valid for these fields. */
+    fun verify(): Boolean {
+        val sig = signature ?: return false
+        return Crypto.verifySignatureQuiet(originPubkey, sig, canonicalSigningBytes())
+    }
+
+    /** Copy of this packet with the given fields replaced. */
+    fun copy(
+        type: PacketType = this.type,
+        origin: String = this.origin,
+        originPubkey: ByteArray = this.originPubkey,
+        destination: String = this.destination,
+        payload: Map<String, JsonValue> = this.payload,
+        ttl: Int = this.ttl,
+        packetId: String = this.packetId,
+        timestamp: String = this.timestamp,
+        signature: ByteArray? = this.signature,
+    ): RmpPacket = RmpPacket(type, origin, originPubkey, destination, payload, ttl, packetId, timestamp, signature)
+
+    /** Copy with TTL decreased by 1, ready to relay (signature kept: TTL is not signed). */
+    fun forwarded(): RmpPacket = copy(ttl = ttl - 1)
+
+    // -- JSON (v1) ---------------------------------------------------------
+
+    /** Dictionary ready for JSON (bytes become base64). */
+    fun toDict(): Map<String, JsonValue> {
+        val data = LinkedHashMap<String, JsonValue>(fieldsForSigning())
+        data["version"] = PROTOCOL_VERSION
+        data["ttl"] = ttl
+        data["signature"] = signature?.toBase64()
+        return data
+    }
+
+    /** Packet serialized for transmission (UTF-8 JSON, version 1). */
+    fun toJsonBytes(): ByteArray =
+        CanonicalJson.dumpsSpaced(toDict()).toByteArray(Charsets.UTF_8)
+
+    // -- CBOR (v2) ---------------------------------------------------------
+
+    /** Packet serialized as CBOR (version 2, see `rmp/codec.py`). */
+    fun toCbor(): ByteArray = PacketCodec.encodePacket(this)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RmpPacket) return false
+        return type == other.type && origin == other.origin &&
+            originPubkey.contentEquals(other.originPubkey) &&
+            destination == other.destination && payload == other.payload &&
+            ttl == other.ttl && packetId == other.packetId &&
+            timestamp == other.timestamp &&
+            (signature == null) == (other.signature == null) &&
+            (signature == null || signature.contentEquals(other.signature))
+    }
+
+    override fun hashCode(): Int {
+        var result = type.hashCode()
+        result = 31 * result + origin.hashCode()
+        result = 31 * result + originPubkey.contentHashCode()
+        result = 31 * result + destination.hashCode()
+        result = 31 * result + payload.hashCode()
+        result = 31 * result + ttl
+        result = 31 * result + packetId.hashCode()
+        result = 31 * result + timestamp.hashCode()
+        result = 31 * result + (signature?.contentHashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "RmpPacket(type=$type, packetId=$packetId, origin=$origin, destination=$destination, ttl=$ttl)"
+
+    companion object {
+        /**
+         * Rebuild a packet from the bytes received from the transport.
+         * Auto-detects the encoding by the first byte: `{` is JSON
+         * (version 1), anything else is CBOR (version 2).
+         */
+        fun fromBytes(raw: ByteArray): RmpPacket {
+            if (raw.isNotEmpty() && raw[0] != '{'.code.toByte()) {
+                return fromCbor(raw)
+            }
+            return fromJsonBytes(raw)
+        }
+
+        /** Rebuild a packet from its JSON encoding (version 1). */
+        fun fromJsonBytes(raw: ByteArray): RmpPacket {
+            val parsed = try {
+                JsonParser.parse(raw.toString(Charsets.UTF_8))
+            } catch (e: Exception) {
+                throw IllegalArgumentException("packet is not valid JSON: ${e.message}", e)
+            }
+            if (parsed !is Map<*, *>) throw IllegalArgumentException("packet is not a JSON object")
+            @Suppress("UNCHECKED_CAST")
+            return fromDict(parsed as Map<String, JsonValue>)
+        }
+
+        /** Rebuild a packet from its CBOR encoding (version 2). */
+        fun fromCbor(raw: ByteArray): RmpPacket = PacketCodec.decodePacket(raw)
+
+        /** Rebuild a packet from a dictionary (raises on a missing field or unknown type). */
+        fun fromDict(data: Map<String, JsonValue>): RmpPacket {
+            try {
+                val version = (data["version"] as? Number)?.toLong()
+                    ?: throw IllegalArgumentException("missing version")
+                if (version != PROTOCOL_VERSION.toLong()) {
+                    throw IllegalArgumentException("unsupported protocol version: $version")
+                }
+                val pktType = PacketType.fromWireName(data["type"] as? String ?: throw IllegalArgumentException("missing type"))
+                val signatureRaw = data["signature"] as? String
+                val signature = if (!signatureRaw.isNullOrEmpty()) signatureRaw.base64ToBytes() else null
+                return RmpPacket(
+                    type = pktType,
+                    origin = data["origin"] as? String ?: throw IllegalArgumentException("missing origin"),
+                    originPubkey = (data["origin_pubkey"] as? String ?: throw IllegalArgumentException("missing origin_pubkey")).base64ToBytes(),
+                    destination = data["destination"] as? String ?: throw IllegalArgumentException("missing destination"),
+                    payload = (data["payload"] as? Map<*, *>)?.let { raw ->
+                        @Suppress("UNCHECKED_CAST")
+                        LinkedHashMap(raw as Map<String, JsonValue>)
+                    } ?: throw IllegalArgumentException("missing payload"),
+                    ttl = (data["ttl"] as? Number)?.toInt() ?: throw IllegalArgumentException("missing ttl"),
+                    packetId = data["packet_id"] as? String ?: throw IllegalArgumentException("missing packet_id"),
+                    timestamp = data["timestamp"] as? String ?: throw IllegalArgumentException("missing timestamp"),
+                    signature = signature,
+                )
+            } catch (e: IllegalArgumentException) {
+                throw e
+            } catch (e: Exception) {
+                throw IllegalArgumentException("invalid packet: ${e.message}", e)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CBOR packet codec (rmp/codec.py).
+// ---------------------------------------------------------------------------
+
+object PacketCodec {
+    // CBOR map keys (see the module docstring in codec.py).
+    private const val KEY_VERSION = 1L
+    private const val KEY_TYPE = 2L
+    private const val KEY_PACKET_ID = 3L
+    private const val KEY_ORIGIN_PUBKEY = 4L
+    private const val KEY_DESTINATION = 5L
+    private const val KEY_TTL = 6L
+    private const val KEY_TIMESTAMP = 7L
+    private const val KEY_PAYLOAD = 8L
+    private const val KEY_SIGNATURE = 9L
+
+    // Payload map keys. LOCATION: 1 latitude, 2 longitude, 3 note.
+    // SOS with location: 1 text, 2 latitude, 3 longitude.
+    // BROADCAST: 1 text, 2 category, 3 official.
+    private const val LOC_LATITUDE = 1L
+    private const val LOC_LONGITUDE = 2L
+    private const val LOC_NOTE = 3L
+    private const val SOS_TEXT = 1L
+    private const val SOS_LATITUDE = 2L
+    private const val SOS_LONGITUDE = 3L
+    private const val BC_TEXT = 1L
+    private const val BC_CATEGORY = 2L
+    private const val BC_OFFICIAL = 3L
+
+    fun isCbor(raw: ByteArray): Boolean = raw.isNotEmpty() && raw[0] != '{'.code.toByte()
+
+    private fun looksLikeHex(value: String): Boolean =
+        value.isNotEmpty() && value.length % 2 == 0 &&
+            value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    /** A node_id / packet_id as raw bytes when it is hex, else as text. */
+    private fun idToCbor(value: String): CborValue =
+        if (value == BROADCAST_DESTINATION) CborValue.Text(value)
+        else if (looksLikeHex(value)) CborValue.Bytes(value.hexToBytes())
+        else CborValue.Text(value)
+
+    private fun idFromCbor(value: CborValue): String =
+        when (value) {
+            is CborValue.Bytes -> value.value.toHex()
+            is CborValue.Text -> value.value
+            else -> throw IllegalArgumentException("id must be bytes or text")
+        }
+
+    fun encodePacket(packet: RmpPacket): ByteArray {
+        val map = cborMapOf(
+            CborValue.IntVal(KEY_VERSION) to CborValue.IntVal(CBOR_VERSION.toLong()),
+            CborValue.IntVal(KEY_TYPE) to CborValue.IntVal(packet.type.code.toLong()),
+            CborValue.IntVal(KEY_PACKET_ID) to idToCbor(packet.packetId),
+            CborValue.IntVal(KEY_ORIGIN_PUBKEY) to CborValue.Bytes(packet.originPubkey),
+            CborValue.IntVal(KEY_DESTINATION) to idToCbor(packet.destination),
+            CborValue.IntVal(KEY_TTL) to CborValue.IntVal(packet.ttl.toLong()),
+            CborValue.IntVal(KEY_TIMESTAMP) to CborValue.IntVal(timestampToMicros(packet.timestamp)),
+            CborValue.IntVal(KEY_PAYLOAD) to encodePayload(packet.type, packet.payload),
+            CborValue.IntVal(KEY_SIGNATURE) to (packet.signature?.let { CborValue.Bytes(it) } ?: CborValue.Null),
+        )
+        return Cbor.encode(map)
+    }
+
+    fun decodePacket(raw: ByteArray): RmpPacket {
+        val data = try {
+            Cbor.decode(raw)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("packet is not valid CBOR: ${e.message}", e)
+        }
+        if (data !is CborValue.Map) throw IllegalArgumentException("CBOR packet is not a map")
+        try {
+            val version = (data.getInt(KEY_VERSION) as? CborValue.IntVal)?.value
+                ?: throw IllegalArgumentException("missing version")
+            if (version != CBOR_VERSION.toLong()) {
+                throw IllegalArgumentException("unsupported CBOR packet version: $version")
+            }
+            val pktType = PacketType.fromCode(
+                ((data.getInt(KEY_TYPE) as? CborValue.IntVal)?.value
+                    ?: throw IllegalArgumentException("missing type")).toInt(),
+            )
+            val packetId = idFromCbor(data.getInt(KEY_PACKET_ID) ?: throw IllegalArgumentException("missing packet_id"))
+            val originPubkey = (data.getInt(KEY_ORIGIN_PUBKEY) as? CborValue.Bytes)?.value
+                ?: throw IllegalArgumentException("origin_pubkey must be bytes")
+            if (originPubkey.size != 32) throw IllegalArgumentException("origin_pubkey must be 32 raw bytes")
+            val destination = idFromCbor(data.getInt(KEY_DESTINATION) ?: throw IllegalArgumentException("missing destination"))
+            val ttl = ((data.getInt(KEY_TTL) as? CborValue.IntVal)?.value
+                ?: throw IllegalArgumentException("missing ttl")).toInt()
+            val timestamp = microsToTimestamp(
+                (data.getInt(KEY_TIMESTAMP) as? CborValue.IntVal)?.value
+                    ?: throw IllegalArgumentException("missing timestamp"),
+            )
+            val payload = decodePayload(pktType, data.getInt(KEY_PAYLOAD) ?: throw IllegalArgumentException("missing payload"))
+            val signatureRaw = data.getInt(KEY_SIGNATURE)
+            val signature = when (signatureRaw) {
+                null, CborValue.Null -> null
+                is CborValue.Bytes -> {
+                    if (signatureRaw.value.size != 64) throw IllegalArgumentException("signature must be 64 raw bytes or null")
+                    signatureRaw.value
+                }
+                else -> throw IllegalArgumentException("signature must be 64 raw bytes or null")
+            }
+            val origin = Crypto.nodeIdFromPublicKey(originPubkey)
+            return RmpPacket(
+                type = pktType,
+                origin = origin,
+                originPubkey = originPubkey,
+                destination = destination,
+                payload = payload,
+                ttl = ttl,
+                packetId = packetId,
+                timestamp = timestamp,
+                signature = signature,
+            )
+        } catch (e: IllegalArgumentException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalArgumentException("invalid CBOR packet: ${e.message}", e)
+        }
+    }
+
+    // -- payloads ----------------------------------------------------------
+
+    private fun encodePayload(type: PacketType, payload: Map<String, JsonValue>): CborValue {
+        return when (type) {
+            PacketType.TEXT -> {
+                if (payload["encrypted"] == true) {
+                    CborValue.Array(
+                        listOf(
+                            CborValue.Bytes((payload["ephemeral_pubkey"] as String).base64ToBytes()),
+                            CborValue.Bytes((payload["nonce"] as String).base64ToBytes()),
+                            CborValue.Bytes((payload["ciphertext"] as String).base64ToBytes()),
+                        ),
+                    )
+                } else {
+                    CborValue.Text(payload["text"] as? String ?: "")
+                }
+            }
+            PacketType.LOCATION -> cborMapOf(
+                CborValue.IntVal(LOC_LATITUDE) to jsonToCbor(payload["latitude"]),
+                CborValue.IntVal(LOC_LONGITUDE) to jsonToCbor(payload["longitude"]),
+                CborValue.IntVal(LOC_NOTE) to CborValue.Text(payload["note"] as? String ?: ""),
+            )
+            PacketType.SOS -> {
+                if (payload.containsKey("latitude") && payload.containsKey("longitude")) {
+                    cborMapOf(
+                        CborValue.IntVal(SOS_TEXT) to CborValue.Text(payload["text"] as? String ?: ""),
+                        CborValue.IntVal(SOS_LATITUDE) to jsonToCbor(payload["latitude"]),
+                        CborValue.IntVal(SOS_LONGITUDE) to jsonToCbor(payload["longitude"]),
+                    )
+                } else {
+                    CborValue.Text(payload["text"] as? String ?: "")
+                }
+            }
+            PacketType.BROADCAST -> cborMapOf(
+                CborValue.IntVal(BC_TEXT) to CborValue.Text(payload["text"] as? String ?: ""),
+                CborValue.IntVal(BC_CATEGORY) to CborValue.Text(payload["category"] as? String ?: "alert"),
+                CborValue.IntVal(BC_OFFICIAL) to CborValue.Bool(payload["official"] as? Boolean ?: false),
+            )
+            // PAYMENT_INTENT, ACK and anything else: the dict as-is.
+            else -> jsonToCbor(payload)
+        }
+    }
+
+    private fun decodePayload(type: PacketType, raw: CborValue): Map<String, JsonValue> {
+        return when (type) {
+            PacketType.TEXT -> {
+                if (raw is CborValue.Array) {
+                    linkedMapOf<String, JsonValue>(
+                        "encrypted" to true,
+                        "ephemeral_pubkey" to (raw.items[0] as CborValue.Bytes).value.toBase64(),
+                        "nonce" to (raw.items[1] as CborValue.Bytes).value.toBase64(),
+                        "ciphertext" to (raw.items[2] as CborValue.Bytes).value.toBase64(),
+                    )
+                } else {
+                    linkedMapOf("encrypted" to false, "text" to (raw as CborValue.Text).value)
+                }
+            }
+            PacketType.LOCATION -> {
+                val map = raw as CborValue.Map
+                linkedMapOf<String, JsonValue>(
+                    "latitude" to cborToJson(map.getInt(LOC_LATITUDE)!!),
+                    "longitude" to cborToJson(map.getInt(LOC_LONGITUDE)!!),
+                    "note" to ((map.getInt(LOC_NOTE) as? CborValue.Text)?.value ?: ""),
+                )
+            }
+            PacketType.SOS -> {
+                if (raw is CborValue.Map) {
+                    linkedMapOf<String, JsonValue>(
+                        "text" to (raw.getInt(SOS_TEXT) as CborValue.Text).value,
+                        "latitude" to cborToJson(raw.getInt(SOS_LATITUDE)!!),
+                        "longitude" to cborToJson(raw.getInt(SOS_LONGITUDE)!!),
+                    )
+                } else {
+                    linkedMapOf("text" to (raw as CborValue.Text).value)
+                }
+            }
+            PacketType.BROADCAST -> {
+                val map = raw as CborValue.Map
+                linkedMapOf<String, JsonValue>(
+                    "text" to (map.getInt(BC_TEXT) as CborValue.Text).value,
+                    "category" to (map.getInt(BC_CATEGORY) as CborValue.Text).value,
+                    "official" to (map.getInt(BC_OFFICIAL) as CborValue.Bool).value,
+                )
+            }
+            else -> {
+                if (raw is CborValue.Map) {
+                    @Suppress("UNCHECKED_CAST")
+                    cborToJson(raw) as Map<String, JsonValue>
+                } else {
+                    throw IllegalArgumentException("unexpected CBOR payload for ${type.wireName}: $raw")
+                }
+            }
+        }
+    }
+
+    // -- generic JSON <-> CBOR conversion (dict-as-is payloads) ------------
+
+    /** A JSON value as a CBOR value (maps keep insertion order, floats stay float64). */
+    fun jsonToCbor(value: JsonValue): CborValue {
+        return when (value) {
+            null -> CborValue.Null
+            is Boolean -> CborValue.Bool(value)
+            is Long -> CborValue.IntVal(value)
+            is Int -> CborValue.IntVal(value.toLong())
+            is Double -> CborValue.FloatVal(value)
+            is Float -> CborValue.FloatVal(value.toDouble())
+            is String -> CborValue.Text(value)
+            is ByteArray -> CborValue.Bytes(value)
+            is Map<*, *> -> {
+                @Suppress("UNCHECKED_CAST")
+                val map = value as Map<String, JsonValue>
+                CborValue.Map(map.entries.map { (k, v) -> CborValue.Text(k) to jsonToCbor(v) })
+            }
+            is List<*> -> CborValue.Array(value.map { jsonToCbor(it) })
+            else -> throw IllegalArgumentException("unsupported JSON value: ${value::class}")
+        }
+    }
+
+    /** A CBOR value as a JSON value (int map keys become their decimal strings). */
+    fun cborToJson(value: CborValue): JsonValue {
+        return when (value) {
+            CborValue.Null -> null
+            is CborValue.Bool -> value.value
+            is CborValue.IntVal -> value.value
+            is CborValue.FloatVal -> value.value
+            is CborValue.Bytes -> value.value
+            is CborValue.Text -> value.value
+            is CborValue.Array -> value.items.map { cborToJson(it) }
+            is CborValue.Map -> {
+                val map = LinkedHashMap<String, JsonValue>()
+                for ((k, v) in value.entries) {
+                    val key = when (k) {
+                        is CborValue.Text -> k.value
+                        is CborValue.IntVal -> k.value.toString()
+                        else -> throw IllegalArgumentException("unsupported CBOR map key: $k")
+                    }
+                    map[key] = cborToJson(v)
+                }
+                map
+            }
+        }
+    }
+}

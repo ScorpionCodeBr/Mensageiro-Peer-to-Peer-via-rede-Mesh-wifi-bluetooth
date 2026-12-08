@@ -1,0 +1,341 @@
+package br.dev.scorpioncode.rmp
+
+// ---------------------------------------------------------------------------
+// Signed presence beacons and neighbor discovery (SPEC, section 4.4).
+//
+// A beacon is a signed "I'm here" frame: each node periodically
+// announces itself, carrying its X25519 public key, so neighbors
+// discover it and can encrypt messages to it with no manual step. A
+// beacon is a link-layer frame, not a packet: it is never relayed —
+// a beacon only proves the sender is in direct radio range.
+//
+// The signature covers the fields (keys 1-6) as canonical CBOR, so
+// any implementation computes the same bytes. The counter must
+// strictly increase per node (replay protection). Rate limiting
+// happens BEFORE verification: a frame arriving less than 0.5 s after
+// the previous frame from the same node is dropped without verifying.
+// ---------------------------------------------------------------------------
+
+/** Marker that identifies a beacon frame. */
+const val BEACON_MARKER = "RMP-BEACON"
+
+/** Largest frame a beacon may occupy (the LoRa frame size, SPEC 6.3). */
+const val MAX_BEACON_BYTES = 200
+
+/** Longest readable name carried in a beacon. Longer names are truncated on creation. */
+const val MAX_BEACON_NAME_LEN = 32
+
+/** Default beacon period: how often a node announces itself. */
+const val DEFAULT_BEACON_INTERVAL_S = 30.0
+
+/** How many beacon intervals of silence before a neighbor is considered gone (default: 3 * 30 s = 90 s). */
+const val DEFAULT_MISSED_INTERVALS = 3
+
+/** Largest neighbor table. When full, new nodes are ignored. */
+const val DEFAULT_MAX_NEIGHBORS = 256
+
+/** Minimum time between two beacon frames from the same node. */
+const val DEFAULT_MIN_BEACON_GAP_S = 0.5
+
+/** How far in the future a beacon's timestamp may be (clock-skew guard). */
+const val MAX_FUTURE_SKEW_S = 300.0
+
+/** How many distinct senders the rate limiter tracks. */
+const val MAX_TRACKED_SENDERS = 1024
+
+// -- beacon frame -------------------------------------------------------------
+
+/** One signed presence announcement from a node. */
+data class Beacon(
+    /** SHA-256 of the Ed25519 public key, in hex. */
+    val nodeId: String,
+    /** Raw Ed25519 public key (32 bytes). */
+    val signingPubkey: ByteArray,
+    /** Raw X25519 public key (32 bytes). */
+    val encryptionPubkey: ByteArray,
+    /** Strictly increasing per node (starts at 1). */
+    val counter: Int,
+    /** Wall-clock time, microseconds since the epoch. */
+    val timestampUs: Long,
+    /** Readable nickname, display only (at most 32 chars). */
+    val name: String,
+    /** Ed25519 signature over the fields above (64 bytes). */
+    val signature: ByteArray,
+) {
+    // -- creation -------------------------------------------------------
+
+    /**
+     * The bytes the signature covers: the beacon's fields except the
+     * signature itself, as canonical CBOR (deterministic, so any
+     * implementation computes the same bytes).
+     */
+    fun signingBytes(): ByteArray {
+        val map = cborMapOf(
+            CborValue.IntVal(1) to CborValue.Text(BEACON_MARKER),
+            CborValue.IntVal(2) to CborValue.Bytes(signingPubkey),
+            CborValue.IntVal(3) to CborValue.Bytes(encryptionPubkey),
+            CborValue.IntVal(4) to CborValue.IntVal(counter.toLong()),
+            CborValue.IntVal(5) to CborValue.IntVal(timestampUs),
+            CborValue.IntVal(6) to CborValue.Text(name),
+        )
+        return Cbor.encode(map, canonical = true)
+    }
+
+    /**
+     * True when this beacon is genuine: the node_id matches the
+     * signing key, and the signature is valid for these fields.
+     */
+    fun verify(): Boolean {
+        if (Crypto.nodeIdFromPublicKey(signingPubkey) != nodeId) return false
+        return Crypto.verifySignatureQuiet(signingPubkey, signature, signingBytes())
+    }
+
+    /** Encode the beacon as CBOR bytes for transmission (canonical CBOR). */
+    fun toBytes(): ByteArray {
+        val map = cborMapOf(
+            CborValue.IntVal(1) to CborValue.Text(BEACON_MARKER),
+            CborValue.IntVal(2) to CborValue.Bytes(signingPubkey),
+            CborValue.IntVal(3) to CborValue.Bytes(encryptionPubkey),
+            CborValue.IntVal(4) to CborValue.IntVal(counter.toLong()),
+            CborValue.IntVal(5) to CborValue.IntVal(timestampUs),
+            CborValue.IntVal(6) to CborValue.Text(name),
+            CborValue.IntVal(7) to CborValue.Bytes(signature),
+        )
+        return Cbor.encode(map, canonical = true)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Beacon) return false
+        return nodeId == other.nodeId &&
+            signingPubkey.contentEquals(other.signingPubkey) &&
+            encryptionPubkey.contentEquals(other.encryptionPubkey) &&
+            counter == other.counter && timestampUs == other.timestampUs &&
+            name == other.name && signature.contentEquals(other.signature)
+    }
+
+    override fun hashCode(): Int {
+        var result = nodeId.hashCode()
+        result = 31 * result + signingPubkey.contentHashCode()
+        result = 31 * result + encryptionPubkey.contentHashCode()
+        result = 31 * result + counter
+        result = 31 * result + timestampUs.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + signature.contentHashCode()
+        return result
+    }
+
+    companion object {
+        /**
+         * Build and sign a beacon for `identity` with this `counter`.
+         * `counter` must be larger than the counter of the previous
+         * beacon from this node. The name defaults to the identity's
+         * name and is truncated to [MAX_BEACON_NAME_LEN] characters.
+         */
+        fun create(
+            identity: Identity,
+            counter: Int,
+            timestampUs: Long? = null,
+            name: String? = null,
+        ): Beacon {
+            require(counter >= 1) { "beacon counter must be >= 1, got $counter" }
+            val displayName = (name ?: identity.name).take(MAX_BEACON_NAME_LEN)
+            val unsigned = Beacon(
+                nodeId = identity.nodeId,
+                signingPubkey = identity.publicKeyBytes,
+                encryptionPubkey = identity.encryptionPublicKeyBytes,
+                counter = counter,
+                timestampUs = timestampUs ?: System.currentTimeMillis() * 1000L,
+                name = displayName,
+                signature = ByteArray(0),
+            )
+            val signature = identity.sign(unsigned.signingBytes())
+            return unsigned.copy(signature = signature)
+        }
+
+        /**
+         * Decode a beacon frame (raises [IllegalArgumentException] if
+         * malformed). This checks structure only — call [Beacon.verify]
+         * for the signature, so the caller can tell "malformed" from
+         * "forged".
+         */
+        fun fromBytes(raw: ByteArray): Beacon {
+            val data = try {
+                Cbor.decode(raw)
+            } catch (e: Exception) {
+                throw IllegalArgumentException("beacon is not valid CBOR: ${e.message}", e)
+            }
+            if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(BEACON_MARKER)) {
+                throw IllegalArgumentException("not a beacon")
+            }
+            try {
+                val signingPubkey = (data.getInt(2) as? CborValue.Bytes)?.value
+                    ?: throw IllegalArgumentException("beacon signing key must be bytes")
+                val encryptionPubkey = (data.getInt(3) as? CborValue.Bytes)?.value
+                    ?: throw IllegalArgumentException("beacon encryption key must be bytes")
+                val counter = (data.getInt(4) as? CborValue.IntVal)?.value
+                    ?: throw IllegalArgumentException("beacon counter must be an int")
+                val timestampUs = (data.getInt(5) as? CborValue.IntVal)?.value
+                    ?: throw IllegalArgumentException("beacon timestamp must be an int")
+                val name = (data.getInt(6) as? CborValue.Text)?.value
+                    ?: throw IllegalArgumentException("beacon name must be text")
+                val signature = (data.getInt(7) as? CborValue.Bytes)?.value
+                    ?: throw IllegalArgumentException("beacon signature must be bytes")
+                if (signingPubkey.size != 32) throw IllegalArgumentException("beacon signing key must be 32 raw bytes")
+                if (encryptionPubkey.size != 32) throw IllegalArgumentException("beacon encryption key must be 32 raw bytes")
+                if (counter < 1) throw IllegalArgumentException("beacon counter out of range: $counter")
+                if (timestampUs <= 0) throw IllegalArgumentException("beacon timestamp out of range: $timestampUs")
+                if (name.length > MAX_BEACON_NAME_LEN) throw IllegalArgumentException("beacon name must be at most $MAX_BEACON_NAME_LEN characters")
+                if (signature.size != 64) throw IllegalArgumentException("beacon signature must be 64 raw bytes")
+                return Beacon(
+                    nodeId = Crypto.nodeIdFromPublicKey(signingPubkey),
+                    signingPubkey = signingPubkey,
+                    encryptionPubkey = encryptionPubkey,
+                    counter = counter.toInt(),
+                    timestampUs = timestampUs,
+                    name = name,
+                    signature = signature,
+                )
+            } catch (e: IllegalArgumentException) {
+                throw e
+            } catch (e: Exception) {
+                throw IllegalArgumentException("invalid beacon: ${e.message}", e)
+            }
+        }
+    }
+}
+
+/** True if `raw` looks like a beacon frame (never raises). */
+fun isBeacon(raw: ByteArray): Boolean {
+    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    return try {
+        val data = Cbor.decode(raw)
+        data is CborValue.Map && data.getInt(1) == CborValue.Text(BEACON_MARKER)
+    } catch (e: Exception) {
+        false
+    }
+}
+
+// -- neighbor table -----------------------------------------------------------
+
+/** What a node knows about one neighbor discovered by beacon. */
+data class NeighborInfo(
+    val nodeId: String,
+    /** X25519 key, learned from the beacon. */
+    val encryptionPubkey: ByteArray,
+    val name: String,
+    /** Counter of the newest accepted beacon. */
+    val counter: Int,
+    /** Wall-clock timestamp of that beacon. */
+    val timestampUs: Long,
+    /** Monotonic time (millis) of the newest accepted beacon. */
+    val lastSeen: Long,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is NeighborInfo) return false
+        return nodeId == other.nodeId && encryptionPubkey.contentEquals(other.encryptionPubkey) &&
+            name == other.name && counter == other.counter &&
+            timestampUs == other.timestampUs && lastSeen == other.lastSeen
+    }
+
+    override fun hashCode(): Int {
+        var result = nodeId.hashCode()
+        result = 31 * result + encryptionPubkey.contentHashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + counter
+        result = 31 * result + timestampUs.hashCode()
+        result = 31 * result + lastSeen.hashCode()
+        return result
+    }
+}
+
+/**
+ * The neighbor table: nodes in direct radio range, with expiry.
+ *
+ * A neighbor is added when its first valid beacon arrives and stays
+ * listed while its beacons keep arriving. After
+ * `beaconIntervalS * missedIntervals` of silence it is removed by
+ * [prune]. The clock is the monotonic clock in millis (injectable, so
+ * tests can control time without sleeping); the wall clock (also
+ * injectable) is used only for the future-timestamp guard.
+ */
+class NeighborTable(
+    val beaconIntervalS: Double = DEFAULT_BEACON_INTERVAL_S,
+    val missedIntervals: Int = DEFAULT_MISSED_INTERVALS,
+    val maxNeighbors: Int = DEFAULT_MAX_NEIGHBORS,
+    val minBeaconGapS: Double = DEFAULT_MIN_BEACON_GAP_S,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    /** Silence after which a neighbor is considered gone (millis). */
+    val expiryMs: Long
+        get() = (beaconIntervalS * missedIntervals * 1000).toLong()
+
+    private val neighbors = LinkedHashMap<String, NeighborInfo>()
+    // Last arrival time of a beacon frame per sender (for the rate
+    // limiter). Updated on EVERY frame, even a dropped one, so a
+    // continuous flood keeps being dropped.
+    private val lastFrameAt = LinkedHashMap<String, Long>()
+
+    @Synchronized
+    fun update(beacon: Beacon, now: Long? = null): String {
+        val current = now ?: clock()
+        // Rate limit first (before the expensive signature check).
+        val lastFrame = lastFrameAt[beacon.nodeId]
+        lastFrameAt[beacon.nodeId] = current
+        while (lastFrameAt.size > MAX_TRACKED_SENDERS) {
+            lastFrameAt.remove(lastFrameAt.keys.first())
+        }
+        if (lastFrame != null && current - lastFrame < (minBeaconGapS * 1000).toLong()) {
+            return "rate-limited"
+        }
+        if (!beacon.verify()) return "bad-signature"
+        // Clock-skew guard: a beacon from the far future is not credible.
+        if (beacon.timestampUs > (wallClockMs() + (MAX_FUTURE_SKEW_S * 1000).toLong()) * 1000L) {
+            return "future-timestamp"
+        }
+        val existing = neighbors[beacon.nodeId]
+        if (existing != null && beacon.counter <= existing.counter) return "replay"
+        if (existing == null && neighbors.size >= maxNeighbors) {
+            pruneLocked(current)
+            if (neighbors.size >= maxNeighbors) return "table-full"
+        }
+        neighbors[beacon.nodeId] = NeighborInfo(
+            nodeId = beacon.nodeId,
+            encryptionPubkey = beacon.encryptionPubkey,
+            name = beacon.name,
+            counter = beacon.counter,
+            timestampUs = beacon.timestampUs,
+            lastSeen = current,
+        )
+        return "accepted"
+    }
+
+    /** Remove neighbors silent for longer than [expiryMs]. Returns the removed node_ids. */
+    @Synchronized
+    fun prune(now: Long? = null): List<String> = pruneLocked(now ?: clock())
+
+    private fun pruneLocked(now: Long): List<String> {
+        val expired = neighbors.filter { now - it.value.lastSeen > expiryMs }.keys.toList()
+        for (nodeId in expired) neighbors.remove(nodeId)
+        return expired
+    }
+
+    /** The neighbor's info, or null when unknown. */
+    @Synchronized
+    fun get(nodeId: String): NeighborInfo? = neighbors[nodeId]
+
+    /** The neighbor's X25519 public key, or null when unknown. */
+    fun encryptionKey(nodeId: String): ByteArray? = get(nodeId)?.encryptionPubkey
+
+    /** All known neighbors (copy). */
+    @Synchronized
+    fun all(): List<NeighborInfo> = neighbors.values.toList()
+
+    @Synchronized
+    operator fun contains(nodeId: String): Boolean = nodeId in neighbors
+
+    @Synchronized
+    fun size(): Int = neighbors.size
+}

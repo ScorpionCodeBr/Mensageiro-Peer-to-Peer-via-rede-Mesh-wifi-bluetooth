@@ -1,0 +1,149 @@
+package br.dev.scorpioncode.rmp
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
+
+// ---------------------------------------------------------------------------
+// Identity of an RMP node (see docs/SPEC.md, section 3).
+//
+// A node is identified by its public key: the `node_id` is the SHA-256
+// of the Ed25519 public key. There is no central registry: anyone
+// generates their own identity offline, and the network trusts it
+// because all messages are signed.
+//
+// The identity holds TWO keys, with separate roles:
+// * Ed25519 — sign packets and prove who you are (identity).
+// * X25519  — receive end-to-end encrypted messages (privacy).
+//
+// Persistence: the SAME format as the Python implementation — two
+// PKCS#8 PEM blocks concatenated (signing key first, encryption key
+// second), written with 0600 permissions. A file saved by either
+// implementation loads in the other. The public keys are re-derived
+// from the seeds on load (see `Crypto.ed25519PublicKeyFromSeed` and
+// `Crypto.x25519PublicKeyFromSeed`).
+// ---------------------------------------------------------------------------
+
+class Identity(
+    val signingKeyPair: KeyPair,
+    val encryptionKeyPair: KeyPair,
+    val name: String = "",
+) {
+    // -- identifiers -------------------------------------------------
+
+    /** Raw Ed25519 public key (32 bytes). */
+    val publicKeyBytes: ByteArray
+        get() = Crypto.publicKeyBytes(signingKeyPair)
+
+    /** Node address: SHA-256 of the public key, in hexadecimal. */
+    val nodeId: String
+        get() = Crypto.nodeIdFromPublicKey(publicKeyBytes)
+
+    /** Raw X25519 public key (32 bytes), for receiving encrypted messages. */
+    val encryptionPublicKeyBytes: ByteArray
+        get() = Crypto.encryptionPublicKeyBytes(encryptionKeyPair)
+
+    /** The first 8 characters of the node_id, for display. */
+    val shortId: String
+        get() = nodeId.substring(0, 8)
+
+    // -- operations -------------------------------------------------------
+
+    /** Sign bytes with this node's Ed25519 key. */
+    fun sign(data: ByteArray): ByteArray = Crypto.sign(signingKeyPair.private, data)
+
+    // -- persistence ----------------------------------------------------
+
+    /**
+     * Save the private keys to a PEM file (permission 0600: only the
+     * owner reads). The file contains both private keys as PKCS#8 PEM
+     * blocks, signing key first. Guard it as you would a password:
+     * whoever holds this file can impersonate you on the network.
+     */
+    fun save(path: Path): Path {
+        path.parent?.let { Files.createDirectories(it) }
+        val blob = StringBuilder()
+        blob.append(pemEncode("PRIVATE KEY", signingKeyPair.private.encoded))
+        blob.append(pemEncode("PRIVATE KEY", encryptionKeyPair.private.encoded))
+        Files.write(path, blob.toString().toByteArray(Charsets.US_ASCII))
+        try {
+            Files.setPosixFilePermissions(
+                path,
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            )
+        } catch (e: UnsupportedOperationException) {
+            // Non-POSIX filesystem: permissions cannot be restricted.
+        }
+        return path
+    }
+
+    override fun toString(): String {
+        val label = if (name.isNotEmpty()) " '$name'" else ""
+        return "Identity(${shortId}...$label)"
+    }
+
+    companion object {
+        /** Create a new identity, with random keys. */
+        fun generate(name: String = ""): Identity =
+            Identity(Crypto.generateSigningKey(), Crypto.generateEncryptionKey(), name)
+
+        /** Load an identity saved by [save]. */
+        fun load(path: Path, name: String = ""): Identity {
+            val data = Files.readString(path, Charsets.US_ASCII)
+            val blocks = data.split("-----END PRIVATE KEY-----")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { it + "\n-----END PRIVATE KEY-----\n" }
+            if (blocks.size != 2) {
+                throw IllegalArgumentException("invalid identity file: $path")
+            }
+            val keys = blocks.map { loadPrivateKey(pemDecode(it)) }
+            // The file order is signing first, encryption second; the
+            // role is also checked from the key algorithm, so a file
+            // with the blocks swapped still loads with the right roles.
+            // (Note: `PrivateKey.algorithm` is NOT used here — the JDK
+            // reports Ed25519 keys as "EdDSA" and X25519 keys as "XDH".)
+            val signing = keys.firstOrNull { it.first == "Ed25519" }?.second
+                ?: throw IllegalArgumentException("identity file has no Ed25519 key: $path")
+            val encryption = keys.firstOrNull { it.first == "X25519" }?.second
+                ?: throw IllegalArgumentException("identity file has no X25519 key: $path")
+            val signingPair = Crypto.ed25519KeyPairFromSeed(Crypto.signingKeySeed(signing))
+            val encryptionPair = Crypto.x25519KeyPairFromSeed(Crypto.encryptionKeySeed(encryption))
+            return Identity(signingPair, encryptionPair, name)
+        }
+
+        /**
+         * Load one PKCS#8 private key, trying Ed25519 first, then
+         * X25519. Returns the algorithm that accepted the DER with the
+         * key: the role is decided by which KeyFactory succeeded.
+         */
+        private fun loadPrivateKey(der: ByteArray): Pair<String, java.security.PrivateKey> {
+            for (algorithm in listOf("Ed25519", "X25519")) {
+                try {
+                    return algorithm to KeyFactory.getInstance(algorithm)
+                        .generatePrivate(PKCS8EncodedKeySpec(der))
+                } catch (e: Exception) {
+                    // Try the next algorithm.
+                }
+            }
+            throw IllegalArgumentException("private key is neither Ed25519 nor X25519")
+        }
+
+        private fun pemEncode(label: String, der: ByteArray): String {
+            val base64 = Base64.getMimeEncoder(64, "\n".toByteArray(Charsets.US_ASCII))
+                .encodeToString(der)
+            return "-----BEGIN $label-----\n$base64\n-----END $label-----\n"
+        }
+
+        private fun pemDecode(pem: String): ByteArray {
+            val body = pem.lines()
+                .filter { !it.startsWith("-----") }
+                .joinToString("")
+            return Base64.getMimeDecoder().decode(body)
+        }
+    }
+}
