@@ -1,0 +1,240 @@
+package br.dev.scorpioncode.rmp
+
+import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class PresenceTest {
+
+    /** A monotonic clock tests can move forward without sleeping. */
+    private class FakeClock(var now: Long = 1_000_000L) {
+        operator fun invoke(): Long = now
+        fun advance(millis: Long) {
+            now += millis
+        }
+    }
+
+    private fun smallTable(clock: FakeClock, wallClockMs: Long = 1_796_000_000_000L): NeighborTable {
+        return NeighborTable(
+            beaconIntervalS = 10.0,
+            missedIntervals = 3,
+            clock = { clock() },
+            wallClockMs = { wallClockMs },
+        )
+    }
+
+    @Test
+    fun `beacon round trip and verify`() {
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1)
+        val raw = beacon.toBytes()
+        assertTrue(isBeacon(raw))
+        assertTrue(raw.size < MAX_BEACON_BYTES) // fits a LoRa frame
+        val decoded = Beacon.fromBytes(raw)
+        assertEquals(beacon, decoded)
+        assertTrue(decoded.verify())
+        assertEquals(alice.nodeId, decoded.nodeId)
+        assertArrayEquals(alice.encryptionPublicKeyBytes, decoded.encryptionPubkey)
+        assertEquals("Ana", decoded.name)
+        assertEquals(1, decoded.counter)
+    }
+
+    @Test
+    fun `beacon with a long name still fits lora`() {
+        val alice = Identity.generate("A".repeat(100))
+        val beacon = Beacon.create(alice, counter = 1)
+        assertEquals(32, beacon.name.length)
+        assertTrue(beacon.toBytes().size < MAX_BEACON_BYTES)
+    }
+
+    @Test
+    fun `beacon tampered name fails verification`() {
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1)
+        val tampered = beacon.copy(name = "Eve")
+        assertFalse(tampered.verify())
+        // Tampering the wire bytes also breaks it.
+        val raw = beacon.toBytes().copyOf()
+        raw[raw.size - 10] = (raw[raw.size - 10].toInt() xor 1).toByte()
+        assertFalse(Beacon.fromBytes(raw).verify())
+    }
+
+    @Test
+    fun `beacon with a forged signature fails verification`() {
+        val alice = Identity.generate("Ana")
+        val eve = Identity.generate("Eve")
+        val beacon = Beacon.create(alice, counter = 1)
+        // Same fields, signed by Eve's key instead of Alice's.
+        val forged = Beacon(
+            nodeId = alice.nodeId,
+            signingPubkey = alice.publicKeyBytes,
+            encryptionPubkey = alice.encryptionPublicKeyBytes,
+            counter = 1,
+            timestampUs = beacon.timestampUs,
+            name = "Ana",
+            signature = eve.sign(beacon.signingBytes()),
+        )
+        assertFalse(forged.verify())
+    }
+
+    @Test
+    fun `beacon counter must be at least 1`() {
+        val alice = Identity.generate("Ana")
+        assertThrows(IllegalArgumentException::class.java) { Beacon.create(alice, counter = 0) }
+    }
+
+    @Test
+    fun `beacon fromBytes rejects malformed frames`() {
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1)
+        val raw = beacon.toBytes()
+        // Truncated.
+        assertThrows(IllegalArgumentException::class.java) { Beacon.fromBytes(raw.copyOfRange(0, raw.size / 2)) }
+        // Not a beacon at all.
+        assertThrows(IllegalArgumentException::class.java) { Beacon.fromBytes("{\"type\": \"TEXT\"}".toByteArray(Charsets.UTF_8)) }
+        assertFalse(isBeacon("not cbor".toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test
+    fun `beacon signing bytes are canonical cbor`() {
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1, timestampUs = 1_796_000_000_000_000L)
+        // Re-encoding the signing map canonically gives the same bytes.
+        val again = Beacon(
+            nodeId = beacon.nodeId,
+            signingPubkey = beacon.signingPubkey,
+            encryptionPubkey = beacon.encryptionPubkey,
+            counter = beacon.counter,
+            timestampUs = beacon.timestampUs,
+            name = beacon.name,
+            signature = ByteArray(0),
+        ).signingBytes()
+        assertArrayEquals(beacon.signingBytes(), again)
+        // The signing bytes decode to the beacon's fields (keys 1-6).
+        val decoded = Cbor.decode(beacon.signingBytes()) as CborValue.Map
+        assertEquals(CborValue.Text(BEACON_MARKER), decoded.getInt(1))
+        assertEquals(CborValue.IntVal(1), decoded.getInt(4))
+        assertEquals(CborValue.Text("Ana"), decoded.getInt(6))
+    }
+
+    @Test
+    fun `neighbor table accepts and expires beacons`() {
+        val clock = FakeClock()
+        val table = smallTable(clock)
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("accepted", table.update(beacon))
+        assertEquals(1, table.size())
+        assertTrue(alice.nodeId in table)
+        assertArrayEquals(alice.encryptionPublicKeyBytes, table.encryptionKey(alice.nodeId))
+        // Silence for longer than 3 x 10 s expires the neighbor.
+        clock.advance(29_000L)
+        assertEquals(emptyList<String>(), table.prune())
+        clock.advance(2_000L)
+        assertEquals(listOf(alice.nodeId), table.prune())
+        assertEquals(0, table.size())
+        assertNull(table.get(alice.nodeId))
+    }
+
+    @Test
+    fun `neighbor table rejects replays`() {
+        val clock = FakeClock()
+        val table = smallTable(clock)
+        val alice = Identity.generate("Ana")
+        val first = Beacon.create(alice, counter = 2, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("accepted", table.update(first))
+        clock.advance(1_000L)
+        // Same counter again: replay.
+        val replay = Beacon.create(alice, counter = 2, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("replay", table.update(replay))
+        // Lower counter: replay too.
+        val older = Beacon.create(alice, counter = 1, timestampUs = 1_796_000_000_000_000L)
+        clock.advance(1_000L)
+        assertEquals("replay", table.update(older))
+        // Higher counter: accepted.
+        clock.advance(1_000L)
+        val newer = Beacon.create(alice, counter = 3, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("accepted", table.update(newer))
+        assertEquals(3, table.get(alice.nodeId)!!.counter)
+    }
+
+    @Test
+    fun `neighbor table rate limits before verifying`() {
+        val clock = FakeClock()
+        val table = smallTable(clock)
+        val alice = Identity.generate("Ana")
+        val first = Beacon.create(alice, counter = 1, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("accepted", table.update(first))
+        // 100 ms later: too soon, dropped without verifying.
+        clock.advance(100L)
+        val second = Beacon.create(alice, counter = 2, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("rate-limited", table.update(second))
+        // 600 ms after the first: accepted (gap measured from the last frame).
+        clock.advance(600L)
+        val third = Beacon.create(alice, counter = 2, timestampUs = 1_796_000_000_000_000L)
+        assertEquals("accepted", table.update(third))
+    }
+
+    @Test
+    fun `neighbor table rejects bad signatures`() {
+        val clock = FakeClock()
+        val table = smallTable(clock)
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1, timestampUs = 1_796_000_000_000_000L)
+        val forged = beacon.copy(name = "Mallory")
+        clock.advance(1_000L)
+        assertEquals("bad-signature", table.update(forged))
+        assertEquals(0, table.size())
+    }
+
+    @Test
+    fun `neighbor table rejects beacons from the far future`() {
+        val clock = FakeClock()
+        val table = smallTable(clock, wallClockMs = 1_796_000_000_000L)
+        val alice = Identity.generate("Ana")
+        // 301 s ahead of the wall clock: beyond the 300 s skew guard.
+        val future = Beacon.create(alice, counter = 1, timestampUs = (1_796_000_000_000L + 301_000L) * 1000L)
+        assertEquals("future-timestamp", table.update(future))
+        // 299 s ahead: accepted.
+        clock.advance(1_000L)
+        val almost = Beacon.create(alice, counter = 1, timestampUs = (1_796_000_000_000L + 299_000L) * 1000L)
+        assertEquals("accepted", table.update(almost))
+    }
+
+    @Test
+    fun `neighbor table full rejects strangers but keeps neighbors`() {
+        val clock = FakeClock()
+        val table = NeighborTable(
+            beaconIntervalS = 10.0,
+            missedIntervals = 3,
+            maxNeighbors = 2,
+            clock = { clock() },
+            wallClockMs = { 1_796_000_000_000L },
+        )
+        val a = Identity.generate("A")
+        val b = Identity.generate("B")
+        val c = Identity.generate("C")
+        assertEquals("accepted", table.update(Beacon.create(a, 1, timestampUs = 1_796_000_000_000_000L)))
+        clock.advance(1_000L)
+        assertEquals("accepted", table.update(Beacon.create(b, 1, timestampUs = 1_796_000_000_000_000L)))
+        clock.advance(1_000L)
+        assertEquals("table-full", table.update(Beacon.create(c, 1, timestampUs = 1_796_000_000_000_000L)))
+        // An existing neighbor can still refresh.
+        clock.advance(1_000L)
+        assertEquals("accepted", table.update(Beacon.create(a, 2, timestampUs = 1_796_000_000_000_000L)))
+        assertEquals(2, table.size())
+    }
+
+    @Test
+    fun `node id mismatch fails verification`() {
+        val alice = Identity.generate("Ana")
+        val beacon = Beacon.create(alice, counter = 1)
+        val mismatched = beacon.copy(nodeId = "00".repeat(32))
+        assertFalse(mismatched.verify())
+    }
+}
