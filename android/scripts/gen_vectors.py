@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Generate cross-language test vectors for the Kotlin port.
+
+Reads the REAL Python implementation (rmp/) and writes
+`android/core/src/test/resources/vectors.json`: packets (JSON + CBOR),
+fragments, ACKs and beacons, all built from FIXED keys, FIXED ids and
+FIXED timestamps, so the output is deterministic — run it twice and
+the file is byte-identical (except for nothing: even the encrypted
+envelope uses a fixed ephemeral key and a fixed nonce).
+
+The Kotlin tests in `android/core/src/test` decode and verify every
+vector, and re-encode packets to byte-identical CBOR. If a vector
+fails, the port is wrong, not the vector.
+
+Run from the repository root (or anywhere — paths are resolved
+relative to this file):
+    .venv/bin/python android/scripts/gen_vectors.py
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
+
+from rmp import crypto
+from rmp.ack import Ack, encode_ack
+from rmp.fragment import fragment_bytes
+from rmp.identity import Identity
+from rmp.packet import Packet, PacketType, canonical_bytes
+from rmp.payment import PaymentIntent
+from rmp.presence import Beacon
+
+OUT_PATH = REPO_ROOT / "android" / "core" / "src" / "test" / "resources" / "vectors.json"
+
+# ---------------------------------------------------------------------------
+# Fixed keys, ids and timestamps (deterministic vectors).
+# ---------------------------------------------------------------------------
+
+ALICE_SIGN_SEED = bytes.fromhex("11" * 32)
+ALICE_ENC_SEED = bytes.fromhex("22" * 32)
+BOB_SIGN_SEED = bytes.fromhex("33" * 32)
+BOB_ENC_SEED = bytes.fromhex("44" * 32)
+EPHEMERAL_SEED = bytes.fromhex("55" * 32)
+FIXED_NONCE = bytes.fromhex("000102030405060708090a0b")
+
+FIXED_TS = "2026-12-07T12:00:00+00:00"
+FIXED_TS_MICROS = "2026-12-07T12:00:00.123456+00:00"
+BEACON_TS_US = 1_796_000_000_000_000  # 2026-11-30T00:53:20Z, fixed wall-clock time
+CREATED_AT = 1_796_123_456.789
+EXPIRES_AT = 1_796_728_256.789  # created_at + 7 days
+
+TEXT_500 = "abcdefghij" * 50  # exactly 500 chars
+
+
+def make_identity(sign_seed: bytes, enc_seed: bytes, name: str) -> Identity:
+    return Identity(
+        ed25519.Ed25519PrivateKey.from_private_bytes(sign_seed),
+        x25519.X25519PrivateKey.from_private_bytes(enc_seed),
+        name=name,
+    )
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def deterministic_envelope(recipient_enc_pubkey: bytes, plaintext: bytes) -> dict:
+    """The same envelope `crypto.encrypt_for` builds, but with a fixed
+    ephemeral key and a fixed nonce, so the vector is deterministic."""
+    ephemeral = x25519.X25519PrivateKey.from_private_bytes(EPHEMERAL_SEED)
+    recipient_public = crypto.load_encryption_public_key(recipient_enc_pubkey)
+    shared_secret = ephemeral.exchange(recipient_public)
+    key = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=b"rmp-v1-e2ee"
+    ).derive(shared_secret)
+    ciphertext = ChaCha20Poly1305(key).encrypt(FIXED_NONCE, plaintext, None)
+    return {
+        "ephemeral_pubkey": crypto.encryption_public_key_bytes(ephemeral),
+        "nonce": FIXED_NONCE,
+        "ciphertext": ciphertext,
+    }
+
+
+def packet_vector(name: str, packet: Packet) -> dict:
+    return {
+        "name": name,
+        "type": packet.type.value,
+        "packet_id": packet.packet_id,
+        "origin": packet.origin,
+        "origin_pubkey_b64": b64(packet.origin_pubkey),
+        "destination": packet.destination,
+        "ttl": packet.ttl,
+        "timestamp": packet.timestamp,
+        "payload": packet.payload,
+        "signature_hex": packet.signature.hex() if packet.signature else None,
+        "canonical_signing_bytes": canonical_bytes(packet.fields_for_signing()).decode("utf-8"),
+        "json": packet.to_bytes().decode("utf-8"),
+        "cbor_hex": packet.to_cbor().hex(),
+    }
+
+
+def build_packet(
+    identity: Identity,
+    pkt_type: PacketType,
+    destination: str,
+    payload: dict,
+    packet_id: str,
+    timestamp: str,
+) -> Packet:
+    packet = Packet(
+        type=pkt_type,
+        origin=identity.node_id,
+        origin_pubkey=identity.public_key_bytes,
+        destination=destination,
+        payload=payload,
+        packet_id=packet_id,
+        timestamp=timestamp,
+    )
+    packet.sign(identity.sign)
+    return packet
+
+
+def main() -> None:
+    alice = make_identity(ALICE_SIGN_SEED, ALICE_ENC_SEED, "Alice")
+    bob = make_identity(BOB_SIGN_SEED, BOB_ENC_SEED, "Bob")
+
+    vectors: dict = {
+        "version": 1,
+        "generator": "android/scripts/gen_vectors.py (rmp v0.5)",
+        "keys": {
+            "alice_signing_pubkey_hex": alice.public_key_bytes.hex(),
+            "alice_encryption_pubkey_hex": alice.encryption_public_key_bytes.hex(),
+            "alice_node_id": alice.node_id,
+            "bob_signing_pubkey_hex": bob.public_key_bytes.hex(),
+            "bob_encryption_pubkey_hex": bob.encryption_public_key_bytes.hex(),
+            "bob_node_id": bob.node_id,
+        },
+        # Alice's identity file, exactly as Identity.save() writes it
+        # (two PKCS#8 PEM blocks). The Kotlin test loads it and checks
+        # the node_id matches — a cross-language identity check.
+        "identity_pem_alice": b"".join(
+            key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+            for key in (alice.signing_key, alice.encryption_key)
+        ).decode("ascii"),
+        "packets": [],
+        "fragments": {},
+        "acks": [],
+        "beacons": [],
+    }
+
+    packets = vectors["packets"]
+
+    # -- TEXT, plain, short -------------------------------------------------
+    packets.append(
+        packet_vector(
+            "text_plain_short",
+            build_packet(
+                alice, PacketType.TEXT, bob.node_id,
+                {"encrypted": False, "text": "Hello, Bob!"},
+                packet_id="aa" * 16, timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- TEXT, plain, non-ASCII (exercises ensure_ascii in signatures) -----
+    packets.append(
+        packet_vector(
+            "text_plain_unicode",
+            build_packet(
+                alice, PacketType.TEXT, bob.node_id,
+                {"encrypted": False, "text": "Olá, mundo! 🎉 Café na praia?"},
+                packet_id="ab" * 16, timestamp=FIXED_TS_MICROS,
+            ),
+        )
+    )
+
+    # -- TEXT, encrypted (deterministic envelope) ---------------------------
+    envelope = deterministic_envelope(
+        bob.encryption_public_key_bytes, "Secret for Bob only.".encode("utf-8")
+    )
+    packets.append(
+        packet_vector(
+            "text_encrypted",
+            build_packet(
+                alice, PacketType.TEXT, bob.node_id,
+                {
+                    "encrypted": True,
+                    "ephemeral_pubkey": b64(envelope["ephemeral_pubkey"]),
+                    "nonce": b64(envelope["nonce"]),
+                    "ciphertext": b64(envelope["ciphertext"]),
+                },
+                packet_id="ac" * 16, timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- LOCATION (floats in the payload and in the signature) --------------
+    packets.append(
+        packet_vector(
+            "location",
+            build_packet(
+                alice, PacketType.LOCATION, bob.node_id,
+                {"latitude": -15.7801, "longitude": -47.9292, "note": "Goiânia"},
+                packet_id="ad" * 16, timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- SOS with location (broadcast) --------------------------------------
+    packets.append(
+        packet_vector(
+            "sos_with_location",
+            build_packet(
+                alice, PacketType.SOS, "*",
+                {"text": "Help! Flood at the bridge.", "latitude": -15.7801, "longitude": -47.9292},
+                packet_id="ae" * 16, timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- SOS without location (broadcast, plain string payload) -------------
+    packets.append(
+        packet_vector(
+            "sos_plain",
+            build_packet(
+                alice, PacketType.SOS, "*",
+                {"text": "SOS!"},
+                packet_id="af" * 16, timestamp=FIXED_TS_MICROS,
+            ),
+        )
+    )
+
+    # -- BROADCAST (official announcement) ----------------------------------
+    packets.append(
+        packet_vector(
+            "broadcast_official",
+            build_packet(
+                alice, PacketType.BROADCAST, "*",
+                {"text": "Shelter open at the school.", "category": "alert", "official": True},
+                packet_id="b0" * 16, timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- PAYMENT_INTENT (nested dict, int + float + null-free payload) ------
+    intent = PaymentIntent(
+        intent_id="intent-0001",
+        payer=alice.node_id,
+        payee=bob.node_id,
+        amount=1500,  # cents: R$ 15.00
+        currency="BRL",
+        memo="bread and milk — pão 🍞",
+        created_at=CREATED_AT,
+        expires_at=EXPIRES_AT,
+    )
+    intent.sign(alice)
+    payment_packet = intent.to_packet(alice)
+    payment_packet.packet_id = "b1" * 16
+    payment_packet.timestamp = FIXED_TS
+    payment_packet.sign(alice.sign)
+    packets.append(packet_vector("payment_intent", payment_packet))
+
+    # -- ACK packet (dict-as-is payload) ------------------------------------
+    packets.append(
+        packet_vector(
+            "ack_packet",
+            build_packet(
+                bob, PacketType.ACK, alice.node_id,
+                {"received": True, "packet_id": "aa" * 16},
+                packet_id="b2" * 16, timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- Fragments: the 500-char text packet, split for Bob -----------------
+    long_packet = build_packet(
+        alice, PacketType.TEXT, bob.node_id,
+        {"encrypted": False, "text": TEXT_500},
+        packet_id="c0" * 16, timestamp=FIXED_TS,
+    )
+    long_cbor = long_packet.to_cbor()
+    frags = fragment_bytes(long_cbor, long_packet.packet_id, destination=bob.node_id)
+    from rmp.fragment import decode_fragment
+
+    vectors["fragments"] = {
+        "packet_name": "text_long_500",
+        "packet_id": long_packet.packet_id,
+        "destination": bob.node_id,
+        "cbor_hex": long_cbor.hex(),
+        "cbor_len": len(long_cbor),
+        "packet_json": long_packet.to_bytes().decode("utf-8"),
+        "canonical_signing_bytes": canonical_bytes(
+            long_packet.fields_for_signing()
+        ).decode("utf-8"),
+        "fragments": [
+            {
+                "hex": frag.hex(),
+                "index": decode_fragment(frag).index,
+                "total": decode_fragment(frag).total,
+                "destination": decode_fragment(frag).destination,
+            }
+            for frag in frags
+        ],
+    }
+    packets.append(packet_vector("text_long_500", long_packet))
+
+    # -- ACKs for the fragmented packet --------------------------------------
+    total = len(frags)
+    full_ack = Ack(long_packet.packet_id, total, frozenset(range(total)))
+    partial_ack = Ack(long_packet.packet_id, total, frozenset({0, 2, 5}))
+    vectors["acks"] = [
+        {
+            "name": "ack_full",
+            "hex": encode_ack(full_ack).hex(),
+            "packet_id": full_ack.packet_id,
+            "total": full_ack.total,
+            "received": sorted(full_ack.received),
+            "ttl": full_ack.ttl,
+            "bitmap_hex": full_ack.bitmap().hex(),
+        },
+        {
+            "name": "ack_partial",
+            "hex": encode_ack(partial_ack).hex(),
+            "packet_id": partial_ack.packet_id,
+            "total": partial_ack.total,
+            "received": sorted(partial_ack.received),
+            "ttl": partial_ack.ttl,
+            "bitmap_hex": partial_ack.bitmap().hex(),
+        },
+    ]
+
+    # -- Beacons from Alice (counters 1 and 2) -------------------------------
+    for counter in (1, 2):
+        beacon = Beacon.create(
+            alice, counter, timestamp_us=BEACON_TS_US + (counter - 1) * 30_000_000
+        )
+        vectors["beacons"].append(
+            {
+                "name": f"beacon_alice_{counter}",
+                "hex": beacon.to_bytes().hex(),
+                "node_id": beacon.node_id,
+                "signing_pubkey_hex": beacon.signing_pubkey.hex(),
+                "encryption_pubkey_hex": beacon.encryption_pubkey.hex(),
+                "counter": beacon.counter,
+                "timestamp_us": beacon.timestamp_us,
+                "name_field": beacon.name,
+                "signature_hex": beacon.signature.hex(),
+                "signing_bytes_hex": beacon.signing_bytes().hex(),
+            }
+        )
+
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OUT_PATH.write_text(json.dumps(vectors, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"wrote {OUT_PATH} ({OUT_PATH.stat().st_size} bytes)")
+    print(f"  packets: {len(packets)}, fragments: {len(frags)}, acks: 2, beacons: 2")
+    print(f"  long packet CBOR: {len(long_cbor)} bytes -> {len(frags)} fragments")
+
+
+if __name__ == "__main__":
+    main()
