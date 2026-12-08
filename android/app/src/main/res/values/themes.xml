@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AppCompat theme required by AppCompatActivity (the manifest
+     references @style/Theme.AppCompat.Light.NoActionBar). -->
+<resources>
+    <style name="Theme.AppCompat.Light.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">#1B5E20</item>
+        <item name="colorPrimaryDark">#103A12</item>
+        <item name="colorAccent">#2E7D32</item>
+    </style>
+</resources>

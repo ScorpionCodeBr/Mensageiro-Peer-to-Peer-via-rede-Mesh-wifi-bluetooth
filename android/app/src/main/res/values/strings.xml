@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ResilientMesh</string>
+    <string name="mesh_start">START MESH</string>
+    <string name="mesh_stop">STOP MESH</string>
+    <string name="send">SEND</string>
+    <string name="sos">SOS</string>
+    <string name="message_hint">Message…</string>
+</resources>
